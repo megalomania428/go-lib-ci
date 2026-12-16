@@ -152,5 +152,5 @@ Network failures, 5xx, 408, 429 and rate-limit 403 responses use `Retry`, honori
 
   ```bash
   git checkout master && git pull
-  git tag -fm $(git branch --sho) v1.0.8 && git push --force origin $(git describe)
+  git tag -fm $(git branch --sho) v1.0.9 && git push --force origin $(git describe)
   ```
