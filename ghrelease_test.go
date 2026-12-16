@@ -93,7 +93,8 @@ func githubSequence(t *testing.T, steps []apiStep) *GitHubClient {
 const releasePath = "/repos/owner/repo/releases"
 
 func TestNewGitHubClient(t *testing.T) {
-	for _, opts := range [][]GitHubOption{nil, {WithGitHubRepo("owner/repo")}} {
+	for _, opts := range [][]GitHubOption{nil, {WithGitHubRepo("owner/repo")},
+		{WithGitHubRepo("owner/repo"), WithGitHubAnonymous(false)}} {
 		if _, err := NewGitHubClient(opts...); !errors.Is(err, ErrMissingOption) {
 			t.Fatal(err)
 		}
@@ -123,13 +124,64 @@ func TestNewGitHubClient(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestNewGitHubClient_Anonymous(t *testing.T) {
+	for _, tt := range []struct{ name, token, want string }{
+		{"empty token", "", ""},
+		{"token", "secret", "Bearer secret"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			server := httptest.NewServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					got = append(got, r.Header.Get("Authorization"))
+					_, _ = io.WriteString(w, `{}`)
+				}),
+			)
+			t.Cleanup(server.Close)
+			c, err := NewGitHubClient(
+				WithGitHubRepo("owner/repo"),
+				WithGitHubToken(tt.token),
+				WithGitHubAnonymous(true),
+				WithGitHubAPIBaseURL(server.URL),
+				WithGitHubHTTPClient(server.Client()),
+				WithGitHubBackoff(BackoffOptions{MaxRetriesTime: -1}),
+				WithGitHubStderr(io.Discard),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CheckRepository(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.FindRelease(context.Background(),
+				WithReleaseTag("app-v1")); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, []string{tt.want, tt.want}) {
+				t.Errorf("Authorization headers = %q, want %q twice", got, tt.want)
+			}
+		})
+	}
+}
 func TestGitHubClient_FindRelease(t *testing.T) {
 	ctx := context.Background()
 	c := githubSequence(t, []apiStep{
 		{
 			method: "GET",
 			path:   releasePath + "/tags/app-v1",
-			body:   `{"id":5,"tag_name":"app-v1"}`,
+			body: `{"id":5,"tag_name":"app-v1","prerelease":true,"assets":[` +
+				`{"id":1,"name":"a.tgz","digest":"sha256:abc"},{"id":2,"name":"b.tgz"}]}`,
+		},
+		{
+			method: "GET",
+			path:   releasePath + "/tags/app-v2",
+			body:   `{"id":6,"tag_name":"app-v2"}`,
+		},
+		{
+			method: "GET",
+			path:   releasePath + "/5/assets?per_page=100",
+			body:   `[{"id":1,"name":"a.tgz","digest":"sha256:abc"},{"id":2,"name":"b.tgz"}]`,
 		},
 		{method: "GET", path: releasePath + "/tags/missing", body: `{}`, status: 404},
 		{
@@ -152,8 +204,18 @@ func TestGitHubClient_FindRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := c.FindRelease(ctx, WithReleaseTag("app-v1"))
-	if err != nil || r.ID != 5 {
+	if err != nil || r.ID != 5 || !r.Prerelease || len(r.Assets) != 2 ||
+		r.Assets[0].Digest != "sha256:abc" || r.Assets[1].Digest != "" {
 		t.Fatalf("%v %v", r, err)
+	}
+	r, err = c.FindRelease(ctx, WithReleaseTag("app-v2"))
+	if err != nil || r.ID != 6 || r.Prerelease || r.Assets != nil {
+		t.Fatalf("%v %v", r, err)
+	}
+	assets, err := c.ListAssets(ctx, WithAssetRelease(5))
+	if err != nil || len(assets) != 2 || assets[0].Digest != "sha256:abc" ||
+		assets[1].Digest != "" {
+		t.Fatalf("%v %v", assets, err)
 	}
 	r, err = c.FindRelease(ctx, WithReleaseTag("missing"))
 	if err != nil || r != nil {
@@ -1684,6 +1746,48 @@ func Test_getPages(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("getPages() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGitHubClient_CheckRepository(t *testing.T) {
+	type args struct {
+		ctx   context.Context
+		steps []apiStep
+	}
+	ctx := context.Background()
+	repoPath := "/repos/owner/repo"
+	tests := []struct {
+		name       string
+		args       args
+		wantStatus int
+	}{
+		{name: "readable", args: args{ctx, []apiStep{
+			{method: "GET", path: repoPath, body: `{"full_name":"owner/repo"}`},
+		}}},
+		{name: "not found", args: args{ctx, []apiStep{
+			{method: "GET", path: repoPath, body: `{"message":"Not Found"}`, status: 404},
+		}}, wantStatus: 404},
+		{name: "forbidden", args: args{ctx, []apiStep{
+			{method: "GET", path: repoPath, body: `{"message":"Forbidden"}`, status: 403},
+		}}, wantStatus: 403},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := githubSequence(t, tt.args.steps)
+			err := c.CheckRepository(tt.args.ctx)
+			if tt.wantStatus == 0 {
+				if err != nil {
+					t.Fatalf("CheckRepository() error = %v, want nil", err)
+				}
+				return
+			}
+			var api *GitHubAPIError
+			if !errors.As(err, &api) || api.StatusCode != tt.wantStatus ||
+				!strings.Contains(err.Error(), "owner/repo") {
+				t.Errorf("CheckRepository() error = %v, want API %d naming the repository",
+					err, tt.wantStatus)
 			}
 		})
 	}

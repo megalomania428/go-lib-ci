@@ -48,6 +48,8 @@ type Release struct {
 	Body string `json:"body"`
 	// Draft indicates an unpublished release.
 	Draft bool `json:"draft"`
+	// Prerelease marks a release that GitHub labels as not production-ready.
+	Prerelease bool `json:"prerelease"`
 	// HTMLURL is the browser URL of the release.
 	HTMLURL string `json:"html_url"`
 	// UploadURL is the upload URI template returned by GitHub.
@@ -64,6 +66,9 @@ type Asset struct {
 	Name string `json:"name"`
 	// Size is the file size in bytes.
 	Size int64 `json:"size"`
+	// Digest is the GitHub content digest such as sha256:<hex>, empty when GitHub has
+	// not computed it.
+	Digest string `json:"digest"`
 	// BrowserDownloadURL is GitHub's browser-facing asset URL.
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
@@ -87,6 +92,7 @@ type GitHubClient struct {
 	http                     *http.Client
 	backoff                  BackoffOptions
 	noProgress               bool
+	anonymous                bool
 	stderr                   io.Writer
 }
 
@@ -101,6 +107,12 @@ func WithGitHubRepo(ownerName string) GitHubOption {
 // WithGitHubToken sets the required API token.
 func WithGitHubToken(token string) GitHubOption {
 	return func(c *GitHubClient) { c.token = token }
+}
+
+// WithGitHubAnonymous allows an empty token; requests then carry no Authorization
+// header, so only public repositories are readable.
+func WithGitHubAnonymous(on bool) GitHubOption {
+	return func(c *GitHubClient) { c.anonymous = on }
 }
 
 // WithGitHubAPIBaseURL overrides the REST endpoint.
@@ -147,7 +159,7 @@ func NewGitHubClient(opts ...GitHubOption) (*GitHubClient, error) {
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return nil, fmt.Errorf("GitHub repository must be owner/name: %q", c.repo)
 	}
-	if strings.TrimSpace(c.token) == "" {
+	if !c.anonymous && strings.TrimSpace(c.token) == "" {
 		return nil, fmt.Errorf("NewGitHubClient: token: %w", ErrMissingOption)
 	}
 	if c.http == nil {
@@ -237,6 +249,16 @@ func releaseOptions(opts []ReleaseOption) *releaseConfig {
 }
 func (c *GitHubClient) endpoint(suffix string) string {
 	return c.api + "/repos/" + c.repo + "/releases" + suffix
+}
+
+// CheckRepository confirms that the repository exists and is readable with the client
+// credentials; any unsuccessful response, including 404 and 403, is an error.
+func (c *GitHubClient) CheckRepository(ctx context.Context) error {
+	_, err := c.request(ctx, http.MethodGet, c.api+"/repos/"+c.repo, nil, nil, "", 0)
+	if err != nil {
+		return fmt.Errorf("check GitHub repository %s: %w", c.repo, err)
+	}
+	return nil
 }
 
 // FindRelease finds a published release or the lowest-ID draft with the tag.
