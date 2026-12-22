@@ -6,9 +6,11 @@ package ci
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -29,7 +31,9 @@ func WithGitBinary(path string) GitOption {
 	return func(c *gitConfig) { c.binary = path }
 }
 
-// WithGitDir sets the clone destination or working tree, defaulting to ".".
+// WithGitDir sets the clone destination or working tree, defaulting to ".". GIT_DIR
+// and GIT_WORK_TREE inherited from the environment still override the repository and
+// the working tree that git finds from it.
 func WithGitDir(dir string) GitOption { return func(c *gitConfig) { c.dir = dir } }
 
 // WithGitStderr sets the error stream.
@@ -118,7 +122,9 @@ func GitClone(ctx context.Context, opts ...GitOption) error {
 	return RunCommand(ctx, WithCommand(c.binary, args...), WithCommandStderr(c.stderr))
 }
 
-// GitChangedFiles returns paths changed between Base and Head.
+// GitChangedFiles returns paths changed between Base and Head, relative to the
+// repository root even when diff.relative is set in Git configuration. It needs Git
+// 2.28 or newer for --no-relative.
 func GitChangedFiles(ctx context.Context, opts ...GitOption) ([]string, error) {
 	c := newGitConfig(opts)
 	if c.base == "" {
@@ -128,7 +134,7 @@ func GitChangedFiles(ctx context.Context, opts ...GitOption) ([]string, error) {
 	if c.mergeBase {
 		sep = "..."
 	}
-	out, err := c.output(ctx, "diff", "--name-only", "--no-renames", "-z",
+	out, err := c.output(ctx, "diff", "--name-only", "--no-relative", "--no-renames", "-z",
 		"--end-of-options", c.base+sep+c.head, "--")
 	if err != nil {
 		return nil, err
@@ -137,7 +143,13 @@ func GitChangedFiles(ctx context.Context, opts ...GitOption) ([]string, error) {
 }
 
 // GitPreviousTag finds the nearest matching tag reachable from Ref, excluding Ref.
-// It returns an empty string without an error when there is no matching tag.
+//
+// It returns an empty string without an error only when git exits with code 128 and
+// a diagnostic line starts with "fatal: No names found" or "fatal: No tags can
+// describe"; any other failure is an error.
+//
+// Glob characters in the excluded tag name are escaped, so only that exact tag is
+// excluded.
 func GitPreviousTag(ctx context.Context, opts ...GitOption) (string, error) {
 	c := newGitConfig(opts)
 	if c.ref == "" {
@@ -148,37 +160,67 @@ func GitPreviousTag(ctx context.Context, opts ...GitOption) (string, error) {
 	}
 	var diagnostic bytes.Buffer
 	c.stderr = &diagnostic
-	exclude := strings.TrimPrefix(c.ref, "refs/tags/")
+	exclude := escapeGlob(strings.TrimPrefix(c.ref, "refs/tags/"))
 	out, err := c.outputEnv(ctx, []string{"LC_ALL=C"}, "describe", "--tags",
 		"--abbrev=0", "--match", c.match, "--exclude", exclude, "--end-of-options", c.ref)
 	if err == nil {
 		return strings.TrimSpace(out), nil
 	}
-	if strings.Contains(diagnostic.String(), "No names found") ||
-		strings.Contains(diagnostic.String(), "No tags can describe") ||
-		strings.Contains(diagnostic.String(), "cannot describe") {
+	if noTagFound(err, diagnostic.String()) {
 		return "", nil
 	}
 	return "", fmt.Errorf("describe %s: %s: %w", c.ref, diagnostic.String(), err)
 }
 
-// GitDiff returns a path-restricted diff between Base and Head.
+// noTagFound tells a missing tag from other failures: git exits with code 128 on
+// every fatal error, so only these diagnostics at a line start mean "no tag".
+func noTagFound(err error, diagnostic string) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 128 {
+		return false
+	}
+	for _, line := range strings.Split(strings.TrimSpace(diagnostic), "\n") {
+		if strings.HasPrefix(line, "fatal: No names found") ||
+			strings.HasPrefix(line, "fatal: No tags can describe") {
+			return true
+		}
+	}
+	return false
+}
+
+// escapeGlob makes git's glob matching treat every character of name literally. It works
+// on bytes, so ref names that are not valid UTF-8 pass through unchanged.
+func escapeGlob(name string) string {
+	var b strings.Builder
+	for i := range len(name) {
+		if strings.IndexByte(`*?[\`, name[i]) >= 0 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(name[i])
+	}
+	return b.String()
+}
+
+// GitDiff returns a path-restricted diff between Base and Head without color or an
+// external diff driver from Git configuration.
 func GitDiff(ctx context.Context, opts ...GitOption) (string, error) {
 	c := newGitConfig(opts)
 	if c.base == "" {
 		return "", fmt.Errorf("GitDiff: base: %w", ErrMissingOption)
 	}
-	args := append([]string{"diff", "--end-of-options", c.base, c.head, "--"}, c.paths...)
+	args := append([]string{"diff", "--no-color", "--no-ext-diff", "--end-of-options",
+		c.base, c.head, "--"}, c.paths...)
 	return c.output(ctx, args...)
 }
 
-// GitLog returns a path-restricted, one-line log without merge commits.
+// GitLog returns a path-restricted, one-line log without merge commits, color or
+// ref decorations from Git configuration.
 func GitLog(ctx context.Context, opts ...GitOption) (string, error) {
 	c := newGitConfig(opts)
 	if c.base == "" {
 		return "", fmt.Errorf("GitLog: base: %w", ErrMissingOption)
 	}
-	args := []string{"log", "--oneline", "--no-merges"}
+	args := []string{"log", "--no-color", "--no-decorate", "--oneline", "--no-merges"}
 	if c.maxCount > 0 {
 		args = append(args, "-n", strconv.Itoa(c.maxCount))
 	}
@@ -186,7 +228,8 @@ func GitLog(ctx context.Context, opts ...GitOption) (string, error) {
 	return c.output(ctx, append(args, c.paths...)...)
 }
 
-// GitShow returns Paths[0] at Ref.
+// GitShow returns Paths[0] at Ref without color or an external diff driver from Git
+// configuration.
 func GitShow(ctx context.Context, opts ...GitOption) (string, error) {
 	c := newGitConfig(opts)
 	if c.ref == "" {
@@ -195,5 +238,6 @@ func GitShow(ctx context.Context, opts ...GitOption) (string, error) {
 	if len(c.paths) == 0 {
 		return "", fmt.Errorf("GitShow: path: %w", ErrMissingOption)
 	}
-	return c.output(ctx, "show", "--end-of-options", c.ref+":"+c.paths[0])
+	return c.output(ctx, "show", "--no-color", "--no-ext-diff", "--end-of-options",
+		c.ref+":"+c.paths[0])
 }

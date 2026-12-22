@@ -52,7 +52,14 @@ func WithPatchStderr(w io.Writer) PatchOption {
 }
 
 // ApplyPatches applies regular .diff and .patch files sorted within each directory.
+// Files named exactly ".diff" or ".patch" are skipped.
+//
+// A context canceled before the call returns its error before options are checked
+// or directories are read.
 func ApplyPatches(ctx context.Context, opts ...PatchOption) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c := patchConfig{binary: "patch", strip: 1, stdout: os.Stdout, stderr: os.Stderr}
 	for _, opt := range opts {
 		opt(&c)
@@ -73,8 +80,9 @@ func ApplyPatches(ctx context.Context, opts ...PatchOption) ([]string, error) {
 			return applied, fmt.Errorf("read patch directory %s: %w", dir, err)
 		}
 		for _, entry := range entries {
-			ext := filepath.Ext(entry.Name())
-			if !entry.Type().IsRegular() || (ext != ".diff" && ext != ".patch") {
+			name := entry.Name()
+			ext := filepath.Ext(name)
+			if !entry.Type().IsRegular() || name == ext || (ext != ".diff" && ext != ".patch") {
 				continue
 			}
 			file, err := patchAbsolutePath(filepath.Join(dir, entry.Name()))

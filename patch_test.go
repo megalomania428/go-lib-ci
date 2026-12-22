@@ -23,7 +23,9 @@ func TestApplyPatches(t *testing.T) {
 		}
 	}
 	dir, last := t.TempDir(), t.TempDir()
-	for _, name := range []string{"02.diff", "01.patch", "ignored.txt"} {
+	for _, name := range []string{
+		"02.diff", "01.patch", "ignored.txt", ".patch", ".diff", ".hidden.patch",
+	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("patch"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -52,6 +54,7 @@ func TestApplyPatches(t *testing.T) {
 	}
 	files, err := ApplyPatches(ctx, opts...)
 	want := []string{
+		filepath.Join(dir, ".hidden.patch"),
 		filepath.Join(dir, "01.patch"),
 		filepath.Join(dir, "02.diff"),
 		filepath.Join(last, "03.diff"),
@@ -60,7 +63,7 @@ func TestApplyPatches(t *testing.T) {
 		t.Fatalf("%v %v", files, err)
 	}
 	if !strings.Contains(out.String(), "-p2\n--batch\n--forward\n-i\n") ||
-		diagnostic.String() != "stderrstderrstderr" {
+		diagnostic.String() != strings.Repeat("stderr", len(want)) {
 		t.Fatalf("%s %s", &out, &diagnostic)
 	}
 	if files, err := ApplyPatches(
@@ -82,6 +85,19 @@ func TestApplyPatches(t *testing.T) {
 	if _, err := ApplyPatches(ctx, append(opts, WithPatchStdout(nil),
 		WithPatchStderr(nil))...); err != nil {
 		t.Fatalf("nil output writer must use the default instead of panicking: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if files, err := ApplyPatches(canceled); !errors.Is(err, context.Canceled) ||
+		files != nil {
+		t.Fatalf("canceled context before option checks: %v %v", files, err)
+	}
+	for _, dirs := range [][]string{{t.TempDir()}, {filepath.Join(dir, "missing")}, {dir}} {
+		out.Reset()
+		files, err := ApplyPatches(canceled, append(opts, WithPatchDirs(dirs...))...)
+		if !errors.Is(err, context.Canceled) || files != nil || out.Len() != 0 {
+			t.Fatalf("canceled context with %v: %v %v %q", dirs, files, err, &out)
+		}
 	}
 	original := patchAbsolutePath
 	patchAbsolutePath = func(string) (string, error) {

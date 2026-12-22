@@ -84,8 +84,8 @@ func TestGitChangedFiles(t *testing.T) {
 		if merge {
 			sep = "..."
 		}
-		wantArgs := "diff\n--name-only\n--no-renames\n-z\n--end-of-options\norigin/master" +
-			sep + "new\n--\n"
+		wantArgs := "diff\n--name-only\n--no-relative\n--no-renames\n-z\n--end-of-options\n" +
+			"origin/master" + sep + "new\n--\n"
 		if string(data) != wantArgs {
 			t.Fatalf("args %q, want %q", data, wantArgs)
 		}
@@ -111,15 +111,18 @@ func TestGitPreviousTag(t *testing.T) {
 	}{
 		{"found", "printf 'app-v1\\n'", "app-v1", false},
 		{"exit error", "exit 1", "", true},
-		{"no names", "if [[ $1 == describe ]]; then echo 'No names " +
-			"found' >&2; exit 128; fi", "", false},
-		{"no tags", "if [[ $1 == describe ]]; then echo 'No tags can " +
-			"describe' >&2; exit 128; fi", "", false},
-		{"cannot describe", "echo 'cannot describe anything' >&2; exit 128", "", false},
-		{"describe error", "if [[ $1 == describe ]]; then echo 'broken' >&" +
-			"2; exit 128; fi", "", true},
+		{"no names", "echo 'fatal: No names found, cannot describe anything.' >&2; " +
+			"exit 128", "", false},
+		{"no tags", "echo \"fatal: No tags can describe 'abc'.\" >&2; exit 128", "", false},
+		{"no tags after warning", "echo 'warning: ignored' >&2; echo 'fatal: No tags " +
+			"can describe x' >&2; exit 128", "", false},
+		{"cannot describe", "echo 'cannot describe anything' >&2; exit 128", "", true},
+		{"describe error", "echo 'fatal: broken' >&2; exit 128", "", true},
 		{"describe exit", "exit 128", "", true},
-		{"forced C locale", "if [[ ${LC_ALL:-} == C ]]; then echo 'No names " +
+		{"no names with exit 1", "echo 'fatal: No names found' >&2; exit 1", "", true},
+		{"no names inside other error", "echo 'fatal: Not a valid object name " +
+			":/No names found' >&2; exit 128", "", true},
+		{"forced C locale", "if [[ ${LC_ALL:-} == C ]]; then echo 'fatal: No names " +
 			"found' >&2; else echo 'Имена не найдены' >&2; fi; exit 128", "", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -138,6 +141,25 @@ func TestGitPreviousTag(t *testing.T) {
 		WithGitMatch("*"),
 	); err == nil {
 		t.Fatal("start error")
+	}
+}
+func TestGitPreviousTagExclude(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "args")
+	t.Setenv("CI_GIT_ARGS", log)
+	binary := testScript(t, "printf '%s\\n' \"$@\" >\"$CI_GIT_ARGS\"; printf 'v1\\n'")
+	for _, tt := range []struct{ ref, exclude string }{
+		{"refs/tags/app-v2", "app-v2"},
+		{`a*b?c[d\e]`, `a\*b\?c\[d\\e]`},
+		{"v\xff*", "v\xff\\*"},
+	} {
+		got, err := GitPreviousTag(context.Background(), WithGitBinary(binary),
+			WithGitRef(tt.ref), WithGitMatch("a*"))
+		data, readErr := os.ReadFile(log)
+		want := "describe\n--tags\n--abbrev=0\n--match\na*\n--exclude\n" + tt.exclude +
+			"\n--end-of-options\n" + tt.ref + "\n"
+		if err != nil || readErr != nil || got != "v1" || string(data) != want {
+			t.Fatalf("%q %v: args %q, want %q, %v", got, err, data, want, readErr)
+		}
 	}
 }
 func gitTestRun(t *testing.T, dir string, args ...string) {
@@ -176,6 +198,12 @@ func TestGitChangedFilesRename(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("GitChangedFiles() = %v, want %v, error %v", got, want, err)
 		}
+	}
+	gitTestRun(t, dir, "config", "diff.relative", "true")
+	got, err := GitChangedFiles(context.Background(),
+		WithGitDir(filepath.Join(dir, "sources", "b")), WithGitBase("HEAD^"))
+	if want := []string{oldPath, newPath}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("diff.relative: GitChangedFiles() = %v, want %v, error %v", got, want, err)
 	}
 	owned := filepath.Join(t.TempDir(), "owned")
 	if _, err := GitChangedFiles(context.Background(), WithGitDir(dir),
@@ -270,7 +298,8 @@ func TestGitDiff(t *testing.T) {
 		WithGitHead("v2"),
 		WithGitPaths("sources/a"),
 	)
-	if err != nil || got != "diff\n--end-of-options\nv1\nv2\n--\nsources/a\n" {
+	want := "diff\n--no-color\n--no-ext-diff\n--end-of-options\nv1\nv2\n--\nsources/a\n"
+	if err != nil || got != want {
 		t.Fatalf("%q %v", got, err)
 	}
 	if _, err := GitDiff(ctx, WithGitBinary("/missing/git"), WithGitBase("x")); err == nil {
@@ -291,7 +320,8 @@ func TestGitLog(t *testing.T) {
 		WithGitMaxCount(3),
 		WithGitPaths("sources/a"),
 	)
-	want := "log\n--oneline\n--no-merges\n-n\n3\n--end-of-options\nv1..v2\n--\nsources/a\n"
+	want := "log\n--no-color\n--no-decorate\n--oneline\n--no-merges\n-n\n3\n" +
+		"--end-of-options\nv1..v2\n--\nsources/a\n"
 	if err != nil || got != want {
 		t.Fatalf("%q %v", got, err)
 	}
@@ -315,7 +345,8 @@ func TestGitShow(t *testing.T) {
 		WithGitRef("v1"),
 		WithGitPaths("sources/a/build.yaml"),
 	)
-	if err != nil || got != "show\n--end-of-options\nv1:sources/a/build.yaml\n" {
+	want := "show\n--no-color\n--no-ext-diff\n--end-of-options\nv1:sources/a/build.yaml\n"
+	if err != nil || got != want {
 		t.Fatalf("%q %v", got, err)
 	}
 	if _, err := GitShow(
