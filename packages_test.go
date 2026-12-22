@@ -1,12 +1,16 @@
-// cspell:ignore dpkg deinstall
+// cspell:ignore dpkg deinstall reinstreq
 package ci
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -459,6 +463,21 @@ func Test_readInstalledPackages(t *testing.T) {
 	); err != nil {
 		t.Fatalf("write trailing sample: %v", err)
 	}
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return path
+	}
+	heldPath := write("held-status", "Package: vim\nStatus: hold ok installed\n")
+	fieldsPath := write("fields-status", "garbage\npackage:\tcurl\n"+
+		"Description: tool\n Package: fake\nSTATUS:  install  ok  installed\n")
+	statesPath := write("states-status", "Package: a\nStatus: install ok half-installed\n\n"+
+		"Package: b\nStatus: install reinstreq installed\n\n"+
+		"Package: c\nStatus: purge ok not-installed\n")
+	crlfPath := write("crlf-status", "Package: crlf\r\nStatus: install ok installed\r\n\r\n")
 
 	type args struct {
 		path string
@@ -485,6 +504,30 @@ func Test_readInstalledPackages(t *testing.T) {
 			name:    "trailing record without blank line is flushed",
 			args:    args{path: trailingPath},
 			want:    map[string]bool{"curl": true},
+			wantErr: false,
+		},
+		{
+			name:    "held package counts as installed",
+			args:    args{path: heldPath},
+			want:    map[string]bool{"vim": true},
+			wantErr: false,
+		},
+		{
+			name:    "field names ignore case and spacing, continuations are skipped",
+			args:    args{path: fieldsPath},
+			want:    map[string]bool{"curl": true},
+			wantErr: false,
+		},
+		{
+			name:    "other states are not installed",
+			args:    args{path: statesPath},
+			want:    map[string]bool{},
+			wantErr: false,
+		},
+		{
+			name:    "CRLF line endings",
+			args:    args{path: crlfPath},
+			want:    map[string]bool{"crlf": true},
 			wantErr: false,
 		},
 	}
@@ -590,28 +633,27 @@ func Test_acquireFileLockContention(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "contention.lock")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	unlock, err := acquireFileLock(ctx, path)
+	unlock, err := acquireFileLock(context.Background(), path)
 	if err != nil {
 		t.Fatalf("first acquire: %v", err)
 	}
+	busy := busyLockSignal(t)
 
-	// Second concurrent acquire must block until the holder releases.
+	// Second concurrent acquire must wait until the holder releases.
 	type result struct {
 		unlock func()
 		err    error
 	}
 	secondDone := make(chan result, 1)
 	go func() {
-		u, err := acquireFileLock(ctx, path)
+		u, err := acquireFileLock(context.Background(), path)
 		secondDone <- result{u, err}
 	}()
+	waitEvent(t, busy, "second acquire attempt")
 	select {
 	case <-secondDone:
-		t.Fatalf("second acquire returned before release")
-	case <-time.After(50 * time.Millisecond):
+		t.Fatalf("second acquire returned while the lock was held")
+	default:
 	}
 	unlock()
 	select {
@@ -620,23 +662,28 @@ func Test_acquireFileLockContention(t *testing.T) {
 			t.Fatalf("second acquire after release failed: %v", res.err)
 		}
 		res.unlock()
-	case <-time.After(2 * time.Second):
+	case <-time.After(lockPatience):
 		t.Fatalf("second acquire did not complete after release")
 	}
 }
 
-// Test_readInstalledPackagesScannerError feeds a status file containing a
-// single line longer than the 1 MiB scanner buffer, forcing scanner.Err to
-// surface a non-nil error.
-func Test_readInstalledPackagesScannerError(t *testing.T) {
+// Test_readInstalledPackagesLongField feeds a 2 MiB field of an unrelated
+// package, which must not break the lookup, and a directory, whose read fails.
+func Test_readInstalledPackagesLongField(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "status")
-	huge := strings.Repeat("a", (1024*1024)+8)
+	huge := "Package: big\nDescription: " + strings.Repeat("a", 2*1024*1024) +
+		"\n\n" + dpkgSample
 	if err := os.WriteFile(path, []byte(huge), 0o644); err != nil {
 		t.Fatalf("write huge: %v", err)
 	}
-	if _, err := readInstalledPackages(path); err == nil {
-		t.Fatalf("expected scanner error from oversized line, got nil")
+	got, err := readInstalledPackages(path)
+	want := map[string]bool{"bash": true, "fuse3": true}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("readInstalledPackages() = %v, %v, want %v", got, err, want)
+	}
+	if _, err := readInstalledPackages(dir); !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("expected a read error for a directory, got %v", err)
 	}
 }
 
@@ -781,16 +828,9 @@ func Test_acquireFileLockFlockError(t *testing.T) {
 	path := filepath.Join(dir, "flock-err.lock")
 	sentinel := errors.New("injected flock error")
 	orig := flockFn
-	// Restore flockFn after test and remove the per-path mutex entry so
-	t.Cleanup(func() {
-		flockFn = orig
-		// Remove the per-path mutex entry so other tests are not affected.
-		processLocksMu.Lock()
-		delete(processLocks, path)
-		processLocksMu.Unlock()
-	})
+	t.Cleanup(func() { flockFn = orig })
 	flockFn = func(fd, how int) error {
-		if how == unix.LOCK_EX {
+		if how == unix.LOCK_EX|unix.LOCK_NB {
 			return sentinel
 		}
 		return orig(fd, how)
@@ -798,5 +838,546 @@ func Test_acquireFileLockFlockError(t *testing.T) {
 	_, err := acquireFileLock(context.Background(), path)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("expected sentinel flock error, got %v", err)
+	}
+}
+
+// lockPatience bounds the wait for an event that comes at once on a healthy
+// host; it only catches a hang.
+const lockPatience = 30 * time.Second
+
+// busyLockSignal wraps flockFn to report each attempt refused because the lock
+// is held, so a test knows a caller is waiting.
+func busyLockSignal(t *testing.T) <-chan struct{} {
+	t.Helper()
+	orig := flockFn
+	busy := make(chan struct{}, 1)
+	flockFn = func(fd, how int) error {
+		err := orig(fd, how)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			select {
+			case busy <- struct{}{}:
+			default:
+			}
+		}
+		return err
+	}
+	t.Cleanup(func() { flockFn = orig })
+	return busy
+}
+
+func waitEvent(t *testing.T, events <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-events:
+	case <-time.After(lockPatience):
+		t.Fatalf("%s did not happen", what)
+	}
+}
+
+// lockFileDescriptors lists the descriptors of this process open on path.
+func lockFileDescriptors(t *testing.T, path string) []int {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fds []int
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err == nil && target == resolved {
+			fd, err := strconv.Atoi(entry.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fds = append(fds, fd)
+		}
+	}
+	return fds
+}
+
+// lockFileAccess returns the access mode the descriptor fd was opened with.
+func lockFileAccess(t *testing.T, fd int) int {
+	t.Helper()
+	info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.Itoa(fd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(info), "\n") {
+		if value, ok := strings.CutPrefix(line, "flags:"); ok {
+			flags, err := strconv.ParseInt(strings.TrimSpace(value), 8, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return int(flags) & unix.O_ACCMODE
+		}
+	}
+	t.Fatalf("no flags for descriptor %d", fd)
+	return 0
+}
+
+func Test_acquireFileLockCanceled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "canceled.lock")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := acquireFileLock(ctx, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a canceled call must not touch the lock file: %v", err)
+	}
+}
+
+// lockAttemptSignal wraps flockFn to report each attempt to take the lock
+// before it is made, whether the attempt waits or not.
+func lockAttemptSignal(t *testing.T) <-chan struct{} {
+	t.Helper()
+	orig := flockFn
+	attempts := make(chan struct{}, 1)
+	flockFn = func(fd, how int) error {
+		if how&unix.LOCK_EX != 0 {
+			select {
+			case attempts <- struct{}{}:
+			default:
+			}
+		}
+		return orig(fd, how)
+	}
+	t.Cleanup(func() { flockFn = orig })
+	return attempts
+}
+
+func Test_acquireFileLockCancelWhileBusy(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("lock descriptors are counted via /proc/self/fd")
+	}
+	for _, tt := range []struct {
+		name      string
+		hold      func(t *testing.T, path string) (release func())
+		holderFDs int
+	}{
+		{"holder in this process", func(t *testing.T, path string) func() {
+			unlock, err := acquireFileLock(context.Background(), path)
+			if err != nil {
+				t.Fatalf("hold the lock: %v", err)
+			}
+			return unlock
+		}, 1},
+		{"holder in another process", func(t *testing.T, path string) func() {
+			cmd := exec.Command("flock", path, "sh", "-c", "echo locked; read x")
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			release := func() {
+				_ = stdin.Close()
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+			ready := make(chan error, 1)
+			go func() {
+				line, err := bufio.NewReader(stdout).ReadString('\n')
+				if err == nil && line != "locked\n" {
+					err = fmt.Errorf("unexpected output %q", line)
+				}
+				ready <- err
+			}()
+			select {
+			case err := <-ready:
+				if err != nil {
+					release()
+					t.Fatalf("flock holder: %v", err)
+				}
+			case <-time.After(lockPatience):
+				release()
+				t.Fatal("flock holder did not take the lock")
+			}
+			return release
+		}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "busy.lock")
+			release := tt.hold(t, path)
+			defer release()
+			attempts := lockAttemptSignal(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				_, err := acquireFileLock(ctx, path)
+				done <- err
+			}()
+			// Canceling only after the first attempt makes a wait that
+			// ignores the context hang below.
+			waitEvent(t, attempts, "lock attempt")
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected context.Canceled, got %v", err)
+				}
+			case <-time.After(lockPatience):
+				t.Fatal("cancellation did not end the wait for the lock")
+			}
+			if fds := lockFileDescriptors(t, path); len(fds) != tt.holderFDs {
+				t.Fatalf("descriptors open on the lock file: %v, want %d of the holder",
+					fds, tt.holderFDs)
+			}
+		})
+	}
+}
+
+// Test_acquireFileLockKeepsNoState locks many files: even a few bytes a call
+// keeps per path after unlock add up to more than the limit.
+func Test_acquireFileLockKeepsNoState(t *testing.T) {
+	dir := t.TempDir()
+	liveHeap := func() int64 {
+		runtime.GC()
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return int64(stats.HeapAlloc)
+	}
+	before := liveHeap()
+	for i := range 10000 {
+		path := filepath.Join(dir, strconv.Itoa(i)+".lock")
+		unlock, err := acquireFileLock(context.Background(), path)
+		if err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+		unlock()
+	}
+	if grown := liveHeap() - before; grown > 64<<10 {
+		t.Fatalf("live heap grew by %d bytes after the locks were released", grown)
+	}
+}
+
+func Test_acquireFileLockMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mode.lock")
+	for _, step := range []string{"new file", "own empty file with another mode"} {
+		unlock, err := acquireFileLock(context.Background(), path)
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		unlock()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if info.Mode().Perm() != 0o666 {
+			t.Fatalf("%s: mode %v, want 0666", step, info.Mode())
+		}
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Test_acquireFileLockReadOnly inspects the descriptor itself, since root
+// could open these files for writing as well.
+func Test_acquireFileLockReadOnly(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("descriptor access modes are read via /proc/self/fdinfo")
+	}
+	dir := t.TempDir()
+	full := filepath.Join(dir, "full.lock")
+	if err := os.WriteFile(full, []byte("x"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	// The umask may trim the modes that the checks below expect.
+	for _, file := range []string{full, target} {
+		if err := os.Chmod(file, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(dir, "link.lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(dir, "foreign.lock")
+	if err := os.WriteFile(foreign, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Only root can give a file away, so another owner is reported by fstat.
+	fstat := fstatFn
+	t.Cleanup(func() { fstatFn = fstat })
+	for _, tt := range []struct {
+		name, path, file string
+		mode             fs.FileMode
+	}{
+		{"non-empty file", full, full, 0o444},
+		{"own empty file behind a symlink", link, target, 0o444},
+		{"empty file of another user", foreign, foreign, 0o600},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fstatFn = fstat
+			if tt.path == foreign {
+				fstatFn = func(fd int, st *unix.Stat_t) error {
+					err := fstat(fd, st)
+					st.Uid = uint32(os.Geteuid()) + 1
+					return err
+				}
+			}
+			unlock, err := acquireFileLock(context.Background(), tt.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fds := lockFileDescriptors(t, tt.path)
+			if len(fds) != 1 || lockFileAccess(t, fds[0]) != unix.O_RDONLY {
+				t.Fatalf("descriptors %v, want one read-only", fds)
+			}
+			unlock()
+			info, err := os.Stat(tt.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != tt.mode {
+				t.Fatalf("mode %v, want %v", info.Mode(), tt.mode)
+			}
+		})
+	}
+}
+
+func Test_acquireFileLockOtherFileKeepsMode(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		shift func(*unix.Stat_t)
+	}{
+		{"other inode", func(st *unix.Stat_t) { st.Ino++ }},
+		{"other device", func(st *unix.Stat_t) { st.Dev++ }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "swapped.lock")
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// lstat sees another regular file, as after a swap between the
+			// open and the check, so the opened file keeps its mode.
+			lstat := lstatFn
+			t.Cleanup(func() { lstatFn = lstat })
+			lstatFn = func(name string, st *unix.Stat_t) error {
+				err := lstat(name, st)
+				tt.shift(st)
+				return err
+			}
+			unlock, err := acquireFileLock(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("mode %v, want 0600", info.Mode())
+			}
+		})
+	}
+}
+
+func Test_acquireFileLockNotRegular(t *testing.T) {
+	dir := t.TempDir()
+	directory := filepath.Join(dir, "dir.lock")
+	if err := os.Mkdir(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo.lock")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{directory, fifo} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := acquireFileLock(context.Background(), path)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("%s: expected a not-regular-file error, got %v", path, err)
+			}
+		case <-time.After(lockPatience):
+			t.Fatalf("%s: opening the lock path hung", path)
+		}
+	}
+}
+
+func Test_acquireFileLockMetadataErrors(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("lock descriptors are counted via /proc/self/fd")
+	}
+	sentinel := errors.New("injected metadata error")
+	failPath := func(string, *unix.Stat_t) error { return sentinel }
+	tests := []struct {
+		name string
+		set  func()
+		want string
+	}{
+		{"fstat", func() {
+			fstatFn = func(int, *unix.Stat_t) error { return sentinel }
+		}, sentinel.Error()},
+		{"lstat", func() { lstatFn = failPath }, sentinel.Error()},
+		{"fchmod", func() {
+			fchmodFn = func(int, uint32) error { return sentinel }
+		}, sentinel.Error()},
+		{"stat", func() { statFn = failPath }, sentinel.Error()},
+		{"replaced path", func() {
+			statFn = func(path string, st *unix.Stat_t) error {
+				err := unix.Stat(path, st)
+				st.Ino++
+				return err
+			}
+		}, "the lock path was replaced"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fstat, lstat, stat, fchmod := fstatFn, lstatFn, statFn, fchmodFn
+			t.Cleanup(func() {
+				fstatFn, lstatFn, statFn, fchmodFn = fstat, lstat, stat, fchmod
+			})
+			// An own empty file with mode 0600 takes every metadata step.
+			path := filepath.Join(t.TempDir(), "meta.lock")
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tt.set()
+			_, err := acquireFileLock(context.Background(), path)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected %q, got %v", tt.want, err)
+			}
+			if fds := lockFileDescriptors(t, path); len(fds) != 0 {
+				t.Fatalf("descriptors left open on the lock file: %v", fds)
+			}
+		})
+	}
+}
+
+func TestEnsurePackagesRejectsNames(t *testing.T) {
+	missingStatus := filepath.Join(t.TempDir(), "missing-status")
+	for _, tt := range []struct {
+		pkg  string
+		want string
+	}{
+		{"", "empty package name provided"},
+		{"foo:amd64", `bad package name "foo:amd64"`},
+		{"foo=1.0", `bad package name "foo=1.0"`},
+		{"foo/stable", `bad package name "foo/stable"`},
+		{"Foo", `bad package name "Foo"`},
+		{"foo bar", `bad package name "foo bar"`},
+		{"curl-", `bad package name "curl-"`},
+		{"-foo", `bad package name "-foo"`},
+		{".foo", `bad package name ".foo"`},
+	} {
+		var stdout bytes.Buffer
+		err := EnsurePackages(context.Background(), []string{"bash", tt.pkg},
+			EnsurePackagesOptions{
+				DpkgStatusFile: missingStatus,
+				Stdout:         &stdout,
+				Stderr:         io.Discard,
+			})
+		if err == nil || err.Error() != tt.want || stdout.Len() != 0 {
+			t.Fatalf("%q: error %v, output %q, want %q and no output", tt.pkg, err,
+				stdout.String(), tt.want)
+		}
+	}
+	// Plain names pass the check and reach the status file.
+	err := EnsurePackages(context.Background(),
+		[]string{"g++", "libc6", "0ad", "lib.x-y", "c"}, EnsurePackagesOptions{
+			DpkgStatusFile: missingStatus,
+			Stdout:         io.Discard,
+			Stderr:         io.Discard,
+		})
+	if err == nil || !strings.Contains(err.Error(), "read dpkg status") {
+		t.Fatalf("expected a status read error for plain names, got %v", err)
+	}
+}
+
+// TestEnsurePackagesRereadsStatus holds the lock while EnsurePackages waits,
+// changes the status file, then releases the lock.
+func TestEnsurePackagesRereadsStatus(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		change  func(path string) error
+		want    string
+		wantApt string
+	}{
+		{"packages installed meanwhile", func(path string) error {
+			return os.WriteFile(path, []byte(dpkgSample+
+				"\nPackage: curl\nStatus: install ok installed\n"), 0o644)
+		}, "", ""},
+		{"package removed meanwhile", func(path string) error {
+			return os.WriteFile(path,
+				[]byte("Package: curl\nStatus: install ok installed\n"), 0o644)
+		}, "", "apt-get update\napt-get install --no-install-recommends -y -- bash\n"},
+		{"status unreadable meanwhile", os.Remove, "read dpkg status", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			statusPath := filepath.Join(dir, "status")
+			if err := os.WriteFile(statusPath, []byte(dpkgSample), 0o644); err != nil {
+				t.Fatalf("write sample: %v", err)
+			}
+			lockPath := filepath.Join(dir, "lock")
+			sudoLog := filepath.Join(dir, "sudo.log")
+			sudo := filepath.Join(dir, "sudo")
+			body := "#!/bin/sh\necho \"$*\" >> '" + sudoLog + "'\n"
+			if err := os.WriteFile(sudo, []byte(body), 0o755); err != nil {
+				t.Fatalf("write fake sudo: %v", err)
+			}
+			unlock, err := acquireFileLock(context.Background(), lockPath)
+			if err != nil {
+				t.Fatalf("hold the lock: %v", err)
+			}
+			defer unlock()
+			busy := busyLockSignal(t)
+			done := make(chan error, 1)
+			go func() {
+				done <- EnsurePackages(context.Background(), []string{"bash", "curl"},
+					EnsurePackagesOptions{
+						DpkgStatusFile: statusPath,
+						Stdout:         io.Discard,
+						Stderr:         io.Discard,
+						LockPath:       lockPath,
+						SudoBinary:     sudo,
+						AptGetBinary:   "apt-get",
+					})
+			}()
+			waitEvent(t, busy, "EnsurePackages lock attempt")
+			if err := tt.change(statusPath); err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			select {
+			case err := <-done:
+				if tt.want == "" && err != nil ||
+					tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+					t.Fatalf("EnsurePackages() error = %v, want %q", err, tt.want)
+				}
+			case <-time.After(lockPatience):
+				t.Fatal("EnsurePackages did not finish after the lock was released")
+			}
+			log, err := os.ReadFile(sudoLog)
+			if tt.wantApt == "" && !errors.Is(err, fs.ErrNotExist) ||
+				tt.wantApt != "" && string(log) != tt.wantApt {
+				t.Fatalf("apt-get calls %q %v, want %q", log, err, tt.wantApt)
+			}
+		})
 	}
 }

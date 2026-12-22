@@ -3,15 +3,18 @@
 package ci
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,14 +30,18 @@ const DefaultAptLockPath = "/var/lock/go-lib-ci-apt.lock"
 // AptLockPathEnv overrides DefaultAptLockPath at run time.
 const AptLockPathEnv = "CI_APT_LOCK_PATH"
 
+// lockPollInterval is the pause between attempts to take a busy apt lock.
+const lockPollInterval = 100 * time.Millisecond
+
 // EnsurePackagesOptions controls EnsurePackages behavior.
 type EnsurePackagesOptions struct {
 	// DpkgStatusFile overrides the path to the dpkg status database.
 	// When empty, /var/lib/dpkg/status is used.
 	DpkgStatusFile string
-	// LockPath is the path used for the inter-process advisory lock guarding
-	// concurrent apt-get invocations from multiple copies of this library.
-	// When empty, AptLockPathEnv or DefaultAptLockPath is used.
+	// LockPath is the advisory lock file shared by concurrent callers,
+	// AptLockPathEnv or DefaultAptLockPath when empty. It must be a regular
+	// file. A new or own empty file gets mode 0666, and an existing one is
+	// opened read-only.
 	LockPath string
 	// Stdout receives the apt-get stdout. Defaults to os.Stdout.
 	Stdout io.Writer
@@ -47,13 +54,20 @@ type EnsurePackagesOptions struct {
 	AptGetBinary string
 }
 
-// EnsurePackages verifies that every requested Debian package is installed,
-// installing the missing ones via `sudo apt-get`. Multiple concurrent callers
-// are serialized through a file lock at LockPath.
+// EnsurePackages installs the missing Debian packages via `sudo apt-get` under
+// a file lock at LockPath, reading the dpkg status again once the lock is held.
+// Names must match [a-z0-9][a-z0-9+.-]* without a trailing "-".
+//
+// Canceling ctx ends the wait for the lock, and a package in status
+// "hold ok installed" counts as installed.
 func EnsurePackages(ctx context.Context, packages []string,
 	opts EnsurePackagesOptions) error {
 	if len(packages) == 0 {
 		return nil
+	}
+	names, err := packageNames(packages)
+	if err != nil {
+		return err
 	}
 	stdout := opts.Stdout
 	if stdout == nil {
@@ -71,16 +85,8 @@ func EnsurePackages(ctx context.Context, packages []string,
 	if err != nil {
 		return fmt.Errorf("read dpkg status: %w", err)
 	}
-	seen := make(map[string]struct{}, len(packages))
 	var missing []string
-	for _, pkg := range packages {
-		if pkg == "" {
-			return fmt.Errorf("empty package name provided")
-		}
-		if _, ok := seen[pkg]; ok {
-			continue
-		}
-		seen[pkg] = struct{}{}
+	for _, pkg := range names {
 		fmt.Fprintf(stdout, "==> package [%s]… ", pkg)
 		if installed[pkg] {
 			fmt.Fprintln(stdout, "exist")
@@ -104,6 +110,16 @@ func EnsurePackages(ctx context.Context, packages []string,
 		return fmt.Errorf("acquire apt lock %s: %w", lockPath, err)
 	}
 	defer unlock()
+	// The previous lock holder may have installed or removed packages while
+	// this caller waited, so the whole list is checked again.
+	installed, err = readInstalledPackages(statusFile)
+	if err != nil {
+		return fmt.Errorf("read dpkg status: %w", err)
+	}
+	missing = slices.DeleteFunc(names, func(pkg string) bool { return installed[pkg] })
+	if len(missing) == 0 {
+		return nil
+	}
 	sudo := opts.SudoBinary
 	if sudo == "" {
 		sudo = "sudo"
@@ -120,6 +136,41 @@ func EnsurePackages(ctx context.Context, packages []string,
 		return fmt.Errorf("apt-get install: %w", err)
 	}
 	return nil
+}
+
+// packageNames checks the whole list before anything is read and drops
+// duplicates. apt-get takes name:arch, name=version and name/release as
+// selectors that never match a dpkg Package field, and a trailing "-" as removal.
+func packageNames(packages []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(packages))
+	names := make([]string, 0, len(packages))
+	for _, pkg := range packages {
+		if pkg == "" {
+			return nil, fmt.Errorf("empty package name provided")
+		}
+		if !validPackageName(pkg) {
+			return nil, fmt.Errorf("bad package name %q", pkg)
+		}
+		if _, ok := seen[pkg]; ok {
+			continue
+		}
+		seen[pkg] = struct{}{}
+		names = append(names, pkg)
+	}
+	return names, nil
+}
+
+func validPackageName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case i > 0 && (c == '+' || c == '.' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return !strings.HasSuffix(name, "-")
 }
 
 func runAptGet(
@@ -151,102 +202,154 @@ func runAptGet(
 	return cmd.Run()
 }
 
-// readInstalledPackages parses the dpkg status file and returns a set of the
-// packages whose Status field is "install ok installed".
+// readInstalledPackages returns the set of packages whose Status in the dpkg
+// status file is "install ok installed" or "hold ok installed". The file is
+// read whole: a line limit lets one long field break every lookup.
 func readInstalledPackages(path string) (map[string]bool, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	installed := make(map[string]bool)
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	var name, status string
 	flush := func() {
-		if name != "" && status == "install ok installed" {
+		if name != "" && installedStatus(status) {
 			installed[name] = true
 		}
 		name, status = "", ""
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
 			flush()
 			continue
 		}
-		if strings.HasPrefix(line, "Package: ") {
-			name = strings.TrimSpace(strings.TrimPrefix(line, "Package: "))
+		// A line starting with a space or a tab continues the previous field.
+		if line[0] == ' ' || line[0] == '\t' {
 			continue
 		}
-		if strings.HasPrefix(line, "Status: ") {
-			status = strings.TrimSpace(strings.TrimPrefix(line, "Status: "))
+		field, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		field = strings.TrimSpace(field)
+		if strings.EqualFold(field, "Package") {
+			name = strings.TrimSpace(value)
+		} else if strings.EqualFold(field, "Status") {
+			status = value
 		}
 	}
 	flush()
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
 	return installed, nil
 }
 
-// processLocks serializes access to the same lock path inside one process.
+func installedStatus(status string) bool {
+	words := strings.Fields(status)
+	return len(words) == 3 && (words[0] == "install" || words[0] == "hold") &&
+		words[1] == "ok" && words[2] == "installed"
+}
+
 var (
-	processLocksMu sync.Mutex
-	processLocks   = map[string]*sync.Mutex{}
 	// flockFn is called to acquire/release the kernel advisory lock. Overridden
 	// in tests to simulate flock errors without touching the real syscall.
 	flockFn = unix.Flock
+	// fstatFn, lstatFn, statFn and fchmodFn are overridden in tests to
+	// simulate metadata failures and a replaced lock path.
+	fstatFn  = unix.Fstat
+	lstatFn  = unix.Lstat
+	statFn   = unix.Stat
+	fchmodFn = unix.Fchmod
 	// killFn sends a signal to a process group. Overridden in tests to simulate
 	// ESRCH without spawning a real process.
 	killFn = syscall.Kill
 )
 
+// acquireFileLock polls a non-blocking flock, so cancellation ends the wait
+// at once and nothing outlives the call. Separate opens of one file conflict
+// even inside one process, so no in-process mutex is needed.
 func acquireFileLock(ctx context.Context, path string) (func(), error) {
-	processLocksMu.Lock()
-	m, ok := processLocks[path]
-	if !ok {
-		m = &sync.Mutex{}
-		processLocks[path] = m
-	}
-	processLocksMu.Unlock()
-	m.Lock()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		m.Unlock()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Snapshot fd before spawning the goroutine: f.Fd() is not safe to call
-	// concurrently with f.Close(), so we must not call it from two goroutines.
+	f, err := openLockFile(path)
+	if err != nil {
+		return nil, err
+	}
 	fd := int(f.Fd())
-	flock := flockFn // snapshot before goroutine to avoid races with test hooks
-	done := make(chan error, 1)
-	go func() { done <- flock(fd, unix.LOCK_EX) }()
-	select {
-	case err := <-done:
-		if err != nil {
+	flock := flockFn // snapshot so the unlock below uses the same hook
+	for {
+		err := flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
 			_ = f.Close()
-			m.Unlock()
 			return nil, err
 		}
-	case <-ctx.Done():
-		// Close() does not interrupt a blocking flock in another goroutine on
-		// Linux. Let the goroutine finish on its own, then release the lock and
-		// close the fd so the fd is not reused while the goroutine is alive.
-		go func() {
-			<-done
-			_ = flock(fd, unix.LOCK_UN)
+		select {
+		case <-ctx.Done():
 			_ = f.Close()
-		}()
-		m.Unlock()
-		return nil, ctx.Err()
+			return nil, ctx.Err()
+		case <-time.After(lockPollInterval):
+		}
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			_ = flock(fd, unix.LOCK_UN)
 			_ = f.Close()
-			m.Unlock()
 		})
 	}, nil
+}
+
+// openLockFile opens the lock file so that every user sharing it can lock it:
+// flock needs only a read-only descriptor. O_NONBLOCK keeps a FIFO planted at
+// the path from hanging the open.
+func openLockFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path,
+		os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NONBLOCK, 0o666)
+	if errors.Is(err, fs.ErrExist) {
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := checkLockFile(f, path); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// checkLockFile accepts only a regular file that path still names. The umask
+// trims the mode of a new file, so an own empty file gets 0666 back, but never
+// through a symlink, whose target may be anything.
+func checkLockFile(f *os.File, path string) error {
+	var opened unix.Stat_t
+	if err := fstatFn(int(f.Fd()), &opened); err != nil {
+		return err
+	}
+	if opened.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errors.New("not a regular file")
+	}
+	if opened.Mode&0o777 != 0o666 && opened.Size == 0 &&
+		int(opened.Uid) == os.Geteuid() {
+		var link unix.Stat_t
+		if err := lstatFn(path, &link); err != nil {
+			return err
+		}
+		if link.Mode&unix.S_IFMT == unix.S_IFREG && link.Dev == opened.Dev &&
+			link.Ino == opened.Ino {
+			if err := fchmodFn(int(f.Fd()), 0o666); err != nil {
+				return err
+			}
+		}
+	}
+	var named unix.Stat_t
+	if err := statFn(path, &named); err != nil {
+		return err
+	}
+	if named.Dev != opened.Dev || named.Ino != opened.Ino {
+		return errors.New("the lock path was replaced")
+	}
+	return nil
 }
