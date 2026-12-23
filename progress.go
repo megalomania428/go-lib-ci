@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -63,8 +65,9 @@ const (
 	// renderer hides it while the size is unknown.
 	ProgressElementPercent
 	// ProgressElementETA is the remaining time, "ETA 0:00:00"; the CI
-	// renderer hides it while the size is unknown and once the transfer is
-	// complete.
+	// renderer shows "ETA -:--:--" while the speed is at most a byte per
+	// second, and hides it while the size is unknown and once the transfer
+	// is complete.
 	ProgressElementETA
 )
 
@@ -105,6 +108,12 @@ func (s progressElements) has(e ProgressElement) bool { return s&(1<<e) != 0 }
 // changes) or once per second, whichever comes first. While the size is
 // unknown it prints the selected bytes, elapsed time and speed followed by a
 // wave in place of the bar, once per second.
+//
+// Stop prints a final line only after a line of the same size kind, known or
+// unknown, and only when the bytes or the known size changed since. A line
+// goes out in one Write through logLine, so a terminal bar drawing on the
+// same writer keeps its block, and a writer with a Flush() error method is
+// flushed after it. Write and Flush errors are ignored.
 type ciRenderer struct {
 	out       io.Writer
 	total     atomic.Int64
@@ -120,14 +129,19 @@ type ciRenderer struct {
 	// filled bar cells, or the integer percentage without the bar element.
 	lastBar   int
 	lastPrint time.Time
-	// lastCompose is when the last unknown-size line was printed.
-	lastCompose time.Time
+	// lastCompose is when the last unknown-size line was printed and
+	// lastComposeBytes the count it showed.
+	lastCompose      time.Time
+	lastComposeBytes int64
 	// elements is the set of line elements to render, never empty.
 	elements progressElements
-	// lastPct is the last percentage actually printed by printPVIfChanged.
-	// It is used so Stop does not duplicate a 100% line and does not draw a
-	// lone 100% frame without any prior output.
-	lastPct float64
+	// lastPct is the last percentage actually printed by printPVIfChanged,
+	// and lastShownBytes and lastShownTotal the count and size it showed.
+	// They are used so Stop does not repeat the last line or a 100% line
+	// and does not draw a lone 100% frame without any prior output.
+	lastPct        int
+	lastShownBytes int64
+	lastShownTotal int64
 	// finalPrinted is set by Stop after it has handled the optional final
 	// line, so a second Stop is a no-op without faking lastPct.
 	finalPrinted bool
@@ -158,8 +172,18 @@ func newCIRenderer(out io.Writer, total int64, reverse bool) *ciRenderer {
 	return r
 }
 
-// SetTotal updates the expected transfer size once known.
+// SetTotal updates the expected transfer size once known. A different size
+// starts the lines over, its 100% line included: progress toward the
+// previous size says nothing about the new one. A final line that would
+// repeat the last printed one is still left out. The time of the last line
+// is kept, so the line of the new size comes in the next frame.
 func (r *ciRenderer) SetTotal(total int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.total.Load() != total {
+		r.lastBar = -1
+		r.lastPct = 0
+	}
 	r.total.Store(total)
 }
 
@@ -192,21 +216,69 @@ func (r *ciRenderer) Stop() {
 	if r.finalPrinted {
 		return
 	}
-	total := r.total.Load()
-	cur := r.counter.Load()
-	if total > 0 && cur > 0 &&
-		!r.lastPrint.IsZero() && r.lastPct < 100 {
-		if final := r.renderFinalLine(cur, total); final != "" {
-			fmt.Fprintln(r.out, final)
-		}
+	if final := r.finalLine(r.counter.Load(), r.total.Load()); final != "" {
+		r.printLine(final)
 	}
 	r.finalPrinted = true
 }
 
-// AddBytes is called by the counting reader on every Read.
+// finalLine returns the line Stop prints, or "" when it would add nothing: a
+// final line follows only a line of the same size kind, known or unknown,
+// and only when the bytes or the known size changed since, even if the text
+// looks the same.
+func (r *ciRenderer) finalLine(cur, total int64) string {
+	switch {
+	case cur == 0:
+		return ""
+	case total <= 0:
+		if r.lastCompose.IsZero() || cur == r.lastComposeBytes {
+			return ""
+		}
+		return r.composeLine(cur, time.Now())
+	case r.lastPrint.IsZero() || r.lastPct >= 100 ||
+		(cur == r.lastShownBytes && total == r.lastShownTotal):
+		return ""
+	}
+	return r.renderFinalLine(cur, total)
+}
+
+// abandon stops the render loop of a bar dropped without Finish. It prints
+// no final line and makes a later Stop print none either.
+func (r *ciRenderer) abandon() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.finalPrinted = true
+	if !r.stopped {
+		r.stopped = true
+		close(r.stop)
+	}
+}
+
+// AddBytes is called by the counting reader on every Read. The counter
+// saturates at math.MaxInt64 instead of wrapping around to negative.
 func (r *ciRenderer) AddBytes(n int64) {
-	if n > 0 {
-		r.counter.Add(n)
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := r.counter.Load()
+		next := cur + n
+		if next < cur {
+			next = math.MaxInt64
+		}
+		if r.counter.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// printLine writes one line through logLine, so a terminal bar drawing on
+// the same writer prints it above its block, then flushes a buffered
+// writer. Progress is decoration: write and flush errors are ignored.
+func (r *ciRenderer) printLine(line string) {
+	logLine(r.out, line+"\n")
+	if f, ok := r.out.(interface{ Flush() error }); ok {
+		_ = f.Flush()
 	}
 }
 
@@ -232,7 +304,7 @@ func (r *ciRenderer) frame() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cur == 0 {
-		fmt.Fprintln(r.out, r.renderWaveLine(ciBarWidth, true))
+		r.printLine(r.renderWaveLine(ciBarWidth, true))
 		return
 	}
 	r.updateSpeed(cur, now)
@@ -281,8 +353,9 @@ func (r *ciRenderer) printComposeIfDue(cur int64, now time.Time) {
 	if line == "" {
 		return
 	}
-	fmt.Fprintln(r.out, line)
+	r.printLine(line)
 	r.lastCompose = now
+	r.lastComposeBytes = cur
 }
 
 // composeLine renders the unknown-size line: the selected bytes (only the
@@ -311,7 +384,7 @@ func (r *ciRenderer) headParts(bytes string, now time.Time) []string {
 		parts = append(parts, formatDuration(now.Sub(r.startedAt)))
 	}
 	if r.elements.has(ProgressElementSpeed) {
-		parts = append(parts, "["+humanBytes(int64(r.speedEWMA), true)+"/s]")
+		parts = append(parts, "["+humanBytes(satInt64(r.speedEWMA), true)+"/s]")
 	}
 	return parts
 }
@@ -329,10 +402,12 @@ func (r *ciRenderer) printPVIfChanged(cur, total int64, now time.Time) {
 	if line == "" {
 		return
 	}
-	fmt.Fprintln(r.out, line)
+	r.printLine(line)
 	r.lastBar = step
 	r.lastPct = pct
 	r.lastPrint = now
+	r.lastShownBytes = cur
+	r.lastShownTotal = total
 }
 
 func (r *ciRenderer) renderFinalLine(cur, total int64) string {
@@ -348,26 +423,27 @@ func (r *ciRenderer) renderFinalLine(cur, total int64) string {
 // The bar takes the columns left to ciBarWidth by the other elements, ETA is
 // omitted once cur reaches total, and an empty selection yields "". It
 // returns the line, the throttling step (the number of filled bar cells, or
-// the integer percentage without the bar element) and the percent value.
-// When r.reverse is true the filled region grows from the right edge of the
-// bar instead of the left.
-func (r *ciRenderer) pvLine(cur, total int64, now time.Time) (string, int, float64) {
+// the integer percentage without the bar element) and the integer
+// percentage. When r.reverse is true the filled region grows from the right
+// edge of the bar instead of the left.
+func (r *ciRenderer) pvLine(cur, total int64, now time.Time) (string, int, int) {
 	if cur > total {
 		cur = total
 	}
 	frac := float64(cur) / float64(total)
-	pct := frac * 100.0
+	// Floored in integers, since 29 / 100 * 100 is 28.999… in floats, and
+	// below 100 until cur reaches total, so 100% never shows next to an
+	// unfinished bar. cur <= total keeps the quotient below 2^64.
+	hi, lo := bits.Mul64(uint64(cur), 100)
+	q, _ := bits.Div64(hi, lo, uint64(total))
+	pct := int(q)
 	head := r.headParts(humanBytes(cur, true)+"/"+humanBytes(total, true), now)
 	var tail []string
 	if r.elements.has(ProgressElementPercent) {
-		tail = append(tail, fmt.Sprintf("%3.0f%%", pct))
+		tail = append(tail, fmt.Sprintf("%3d%%", pct))
 	}
 	if r.elements.has(ProgressElementETA) && cur < total {
-		var eta time.Duration
-		if r.speedEWMA > 1 {
-			eta = time.Duration(float64(total-cur)/r.speedEWMA) * time.Second
-		}
-		tail = append(tail, "ETA "+formatDuration(eta))
+		tail = append(tail, "ETA "+r.eta(total-cur))
 	}
 	if !r.elements.has(ProgressElementBar) {
 		return strings.Join(append(head, tail...), " "), int(pct), pct
@@ -409,10 +485,22 @@ func (r *ciRenderer) pvLine(cur, total int64, now time.Time) (string, int, float
 	return strings.Join(append(head, tail...), " "), filled, pct
 }
 
+// eta renders the time to transfer left more bytes at the current speed in
+// whole seconds, without overflowing time.Duration on a huge size.
+func (r *ciRenderer) eta(left int64) string {
+	// At a byte per second or less the speed is unknown or stalled, and no
+	// estimate is honest.
+	if r.speedEWMA <= 1 {
+		return "-:--:--"
+	}
+	return formatSeconds(satInt64(float64(left) / r.speedEWMA))
+}
+
 // humanBytes renders a byte count as a human-readable string. When short is
 // true the output uses compact pv-style single-letter suffixes without spaces
 // (e.g. "3.0M"). When short is false it uses IEC binary suffixes with spaces
-// (e.g. "3.0 MiB").
+// (e.g. "3.0 MiB"). The unit and the digits follow the rounded value, so
+// 1048575 is "1.0M" rather than "1024K".
 func humanBytes(n int64, short bool) string {
 	if n < 0 {
 		n = 0
@@ -430,13 +518,27 @@ func humanBytes(n int64, short bool) string {
 		f /= unit
 		idx++
 	}
-	if short {
-		if f >= 100 {
-			return fmt.Sprintf("%.0f%c", f, suffixes[idx])
-		}
-		return fmt.Sprintf("%.1f%c", f, suffixes[idx])
+	text := humanNumber(f, short)
+	// Rounding can reach the next unit: 1048575 bytes would print 1024K.
+	if strings.HasPrefix(text, "1024") && idx < len(suffixes)-1 {
+		f /= unit
+		idx++
+		text = humanNumber(f, short)
 	}
-	return fmt.Sprintf("%.1f %ciB", f, suffixes[idx])
+	if short {
+		return fmt.Sprintf("%s%c", text, suffixes[idx])
+	}
+	return fmt.Sprintf("%s %ciB", text, suffixes[idx])
+}
+
+// humanNumber renders f with one decimal; a short number keeps the decimal
+// only while it has at most two digits after rounding, so 99.96 is "100".
+func humanNumber(f float64, short bool) string {
+	text := fmt.Sprintf("%.1f", f)
+	if short && len(text) > 4 {
+		return fmt.Sprintf("%.0f", f)
+	}
+	return text
 }
 
 // formatDuration renders a duration as h:mm:ss, matching pv output like
@@ -445,11 +547,24 @@ func formatDuration(d time.Duration) string {
 	if d < 0 {
 		d = 0
 	}
-	total := int64(d.Seconds())
+	return formatSeconds(int64(d / time.Second))
+}
+
+// formatSeconds renders whole seconds as h:mm:ss, hours unbounded.
+func formatSeconds(total int64) string {
 	h := total / 3600
 	m := (total % 3600) / 60
 	s := total % 60
 	return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+}
+
+// satInt64 converts a non-negative f to int64, saturating at math.MaxInt64
+// where a plain conversion is undefined.
+func satInt64(f float64) int64 {
+	if f >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(f)
 }
 
 // renderWaveLine mirrors the fly() function from curl's tool_cb_prg.c. The
@@ -533,14 +648,17 @@ func isTerminal(f *os.File) bool {
 // ProgressOptions configures ProgressBar behavior. Zero values reproduce the
 // defaults FetchURL applies today for downloads.
 type ProgressOptions struct {
-	// Name is printed before the byte counter in mpb mode. An empty string
-	// is fine: the bar is then rendered without a prefix.
+	// Name is printed before the byte counter in mpb mode, with its control
+	// characters, line breaks included, drawn as spaces. An empty string is
+	// fine: the bar is then rendered without a prefix.
 	Name string
 	// Total is the known full size of the stream in bytes. 0 or a negative
 	// value leaves the size unknown: the CI renderer shows the wave
 	// indicator without percentage and ETA, and mpb an indeterminate bar.
 	Total int64
-	// Stderr is where the bar is drawn. Defaults to os.Stderr.
+	// Stderr is where the bar is drawn. Defaults to os.Stderr. A writer with
+	// a Flush() error method, such as *bufio.Writer, is flushed after every
+	// CI line.
 	Stderr io.Writer
 	// CIMode forces the line-per-frame CI renderer (true) or mpb (false).
 	// nil means auto-detection via term.IsTerminal(Stderr), as in FetchURL.
@@ -630,6 +748,13 @@ func newProgressConfig(opts []ProgressOption) progressConfig {
 // longer used after Finish. Its methods stay safe to call after the context
 // given to the constructor is canceled, and Finish then returns without
 // waiting for progress that will never come.
+//
+// Drawing is best effort: write errors of Stderr are ignored. Stderr must not
+// block, since Finish, SetTotal, the render loop and log lines printed above
+// the bars of all ProgressBar instances wait for its writes. Stderr is
+// written, and in CI mode flushed, from several goroutines: a Stderr shared
+// with other writers must be safe for concurrent use, which a bare
+// bufio.Writer is not.
 type ProgressBar interface {
 	// WrapReader returns an io.ReadCloser that adds the number of bytes read
 	// to the bar's counter on every Read. Close closes the wrapped reader
@@ -641,16 +766,27 @@ type ProgressBar interface {
 	// io.Closer: callers remain responsible for closing it themselves.
 	WrapWriter(io.Writer) io.WriteCloser
 	// AddBytes increments the counter directly. Useful when the bytes are
-	// already counted by an existing pipeline.
+	// already counted by an existing pipeline. Bytes past a known size,
+	// counted by any of these methods, are kept: the mpb bar shows them over
+	// its size with a zero estimate.
 	AddBytes(int64)
 	// SetTotal updates the expected size after start (e.g. when
 	// Content-Length arrives only after the bar has already been drawn).
 	// Non-positive values mean the size is unknown: the CI renderer
 	// switches to its unknown-size line, the mpb bar keeps its current total.
+	// A different size starts the CI lines over, the 100% line included,
+	// unless the final line would repeat the last one. Finish treats the mpb
+	// bar by its latest positive size.
 	SetTotal(int64)
 	// Finish closes the bar, printing the final line (in CI mode) or
-	// finishing mpb.Progress. err is passed so the mpb bar can render an
-	// abort instead of a successful completion.
+	// finishing mpb.Progress. In CI mode a final line follows only a line
+	// of the same size kind, known or unknown, and only when the bytes or
+	// the known size changed since; err does not change it. In mpb mode a
+	// non-nil err marks the bar "[failed]" without the error text, unless mpb
+	// cuts the mark off at the terminal width or has already drawn the last
+	// frame after the context was canceled. A bar dropped without Finish
+	// stops drawing, without a final line, only once the garbage collector
+	// finds it and its wrappers unreachable.
 	Finish(err error)
 }
 
@@ -682,6 +818,8 @@ func (noopProgressBar) Finish(error)   {}
 // used in CI logs without a TTY.
 type ciProgressBar struct {
 	r *ciRenderer
+	// cleanup stops r once the bar is dropped without Finish.
+	cleanup runtime.Cleanup
 }
 
 type ciCountingReadCloser struct {
@@ -699,6 +837,8 @@ func (c ciCountingReadCloser) Close() error {
 type ciCountingWriteCloser struct {
 	w   io.Writer
 	bar *ciRenderer
+	// keep holds the ProgressBar reachable while the wrapper is in use.
+	keep *ciProgressBar
 }
 
 func (c *ciCountingWriteCloser) Write(p []byte) (int, error) {
@@ -723,7 +863,7 @@ func (p *ciProgressBar) WrapReader(r io.Reader) io.ReadCloser {
 }
 
 func (p *ciProgressBar) WrapWriter(w io.Writer) io.WriteCloser {
-	return &ciCountingWriteCloser{w: w, bar: p.r}
+	return &ciCountingWriteCloser{w: w, bar: p.r, keep: p}
 }
 
 func (p *ciProgressBar) AddBytes(n int64) { p.r.AddBytes(n) }
@@ -732,7 +872,14 @@ func (p *ciProgressBar) SetTotal(n int64) { p.r.SetTotal(n) }
 // Finish stops the renderer. err is ignored: unlike the mpb bar, the
 // line-per-frame CI renderer has no separate visual "aborted" state to
 // render, so a failed transfer looks the same as a successful one here.
-func (p *ciProgressBar) Finish(error) { p.r.Stop() }
+func (p *ciProgressBar) Finish(error) {
+	p.cleanup.Stop()
+	p.r.Stop()
+}
+
+// abandonCIRenderer stops the renderer of a ciProgressBar dropped without
+// Finish, in its own goroutine, since a frame may hold r.mu while it writes.
+func abandonCIRenderer(r *ciRenderer) { go r.abandon() }
 
 // mpbProgressBar is a ProgressBar on top of *mpb.Progress/*mpb.Bar, used for
 // TTY output.
@@ -743,11 +890,42 @@ type mpbProgressBar struct {
 	// bar creation time) shared by AddBytes and WrapWriter.
 	mu       sync.Mutex
 	lastIncr time.Time
-	// indeterminate records whether the bar was constructed with total <= 0
-	// (size unknown ahead of time). mpb only arms triggerComplete for bars
-	// built with total > 0, so such a bar's Completed() is always false and
-	// Finish must route it through SetTotal(-1, true) instead of Abort.
+	// indeterminate records whether the size is still unknown: neither
+	// opts.Total nor SetTotal has given the bar a positive size yet. Guarded
+	// by mu. Every bar is built without mpb's triggerComplete, so it never
+	// completes by itself; Finish completes a bar of unknown size through
+	// SetTotal(-1, true) and any other one through EnableTriggerComplete.
 	indeterminate bool
+	// failed is read by the "[failed]" decorator. It is allocated apart from
+	// the bar, since mpb keeps the decorators reachable.
+	failed *atomic.Bool
+	// cleanup removes the bar once it is dropped without Finish.
+	cleanup runtime.Cleanup
+}
+
+// mpbReader keeps the ProgressBar reachable while its reader is in use.
+type mpbReader struct {
+	io.ReadCloser
+	keep *mpbProgressBar
+}
+
+// Read keeps the ProgressBar reachable until the wrapped Read returns: a
+// promoted Read would leave keep dead during a blocking read.
+func (r mpbReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	runtime.KeepAlive(r.keep)
+	return n, err
+}
+
+// mpbWriterToReader is an mpbReader that keeps the WriteTo of the mpb proxy.
+type mpbWriterToReader struct {
+	mpbReader
+}
+
+func (r mpbWriterToReader) WriteTo(w io.Writer) (int64, error) {
+	n, err := r.ReadCloser.(io.WriterTo).WriteTo(w)
+	runtime.KeepAlive(r.keep)
+	return n, err
 }
 
 type mpbCountingWriteCloser struct {
@@ -769,7 +947,10 @@ func (m *mpbProgressBar) WrapReader(r io.Reader) io.ReadCloser {
 	// mpb returns nil once the bar has stopped (its context is canceled or it
 	// is complete); the stream then passes through without being counted.
 	if rc := m.bar.ProxyReader(r); rc != nil {
-		return rc
+		if _, ok := rc.(io.WriterTo); ok {
+			return mpbWriterToReader{mpbReader{ReadCloser: rc, keep: m}}
+		}
+		return mpbReader{ReadCloser: rc, keep: m}
 	}
 	return noopProgressBar{}.WrapReader(r)
 }
@@ -808,31 +989,57 @@ func (m *mpbProgressBar) incr(n int64) {
 // renderer treats a non-positive total as unknown.
 func (m *mpbProgressBar) SetTotal(n int64) {
 	if n > 0 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		m.bar.SetTotal(n, false)
+		m.indeterminate = false
 	}
 }
 
 func (m *mpbProgressBar) Finish(err error) {
+	m.cleanup.Stop()
+	m.mu.Lock()
+	indeterminate := m.indeterminate
+	m.mu.Unlock()
 	switch {
 	case err != nil:
+		m.failed.Store(true)
 		m.bar.Abort(false)
-	case m.indeterminate:
-		// Bars constructed with total <= 0 never have mpb's triggerComplete
-		// armed, so Completed() would stay false forever; SetTotal(-1, true)
-		// freezes the total at whatever was actually written and completes
-		// the bar, letting p.Wait() return.
+	case indeterminate:
+		// SetTotal(-1, true) freezes the total at whatever was actually
+		// written and completes the bar, letting p.Wait() return.
 		m.bar.SetTotal(-1, true)
 	default:
-		// Bars constructed with total > 0 have triggerComplete set, which
-		// makes SetTotal a no-op; aborting (without dropping the bar from
-		// output) is the only way to guarantee p.Wait() returns when
-		// current never reached total. mpb ignores Abort on a completed or
-		// stopped bar, so the bar state is not read here: once the context
-		// is canceled, reading it races with the final render.
+		// EnableTriggerComplete completes a bar that has reached its size at
+		// once, which makes the Abort below a no-op. Aborting (without
+		// dropping the bar from output) lets p.Wait() return when current
+		// never reached total. mpb ignores Abort on a completed or stopped
+		// bar, so the bar state is not read here: once the context is
+		// canceled, reading it races with the final render.
+		m.bar.EnableTriggerComplete()
 		m.bar.Abort(false)
 	}
 	m.p.Wait()
 	removeTTYBar(m.p)
+}
+
+// abandonedBar is what the cleanup of an mpbProgressBar dropped without
+// Finish needs; it must not reference the mpbProgressBar itself.
+type abandonedBar struct {
+	p   *mpb.Progress
+	bar *mpb.Bar
+}
+
+// abandonTTYBar removes the bar of an mpbProgressBar dropped without Finish
+// and stops its container, in its own goroutine, since Wait waits for the
+// last frame to be written. Wait rather than Shutdown lets that frame erase
+// the bar; Shutdown would stop the container with the bar still drawn.
+func abandonTTYBar(a abandonedBar) {
+	go func() {
+		a.bar.Abort(true)
+		a.p.Wait()
+		removeTTYBar(a.p)
+	}()
 }
 
 // NewProgressBar assembles a ProgressBar, choosing between mpb and the CI
@@ -945,6 +1152,17 @@ func sanitizeTTYLine(line string) string {
 	}, strings.ReplaceAll(line, "\r\n", "\n"))
 }
 
+// sanitizeTTYName turns every control character of a bar name, line breaks
+// included, into a space, so the name stays on the line of its bar.
+func sanitizeTTYName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, name)
+}
+
 func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 	if ctx == nil {
 		ctx = context.Background()
@@ -968,7 +1186,9 @@ func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 		r := newCIRenderer(opts.Stderr, opts.Total, opts.Reverse)
 		r.elements = elements
 		r.Start(ctx)
-		return &ciProgressBar{r: r}
+		cp := &ciProgressBar{r: r}
+		cp.cleanup = runtime.AddCleanup(cp, abandonCIRenderer, r)
+		return cp
 	}
 	// mpb may still add a bar to a container whose context is already
 	// canceled and then draw the aborted bar, so a canceled context gets a bar
@@ -982,16 +1202,24 @@ func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 	appended := []decor.Decorator{
 		decor.EwmaSpeed(decor.SizeB1024(0), " % .2f", 60),
 		decor.Name(" "),
-		decor.EwmaETA(decor.ET_STYLE_GO, 60),
+		clampedETA{decor.EwmaETA(decor.ET_STYLE_GO, 60)},
 	}
 	if cfg.custom {
 		prepend, appended = mpbElementDecorators(elements, createdAt)
 	}
 	if opts.Name != "" {
 		prepend = append(
-			[]decor.Decorator{decor.Name(opts.Name + " ")}, prepend...,
+			[]decor.Decorator{decor.Name(sanitizeTTYName(opts.Name) + " ")},
+			prepend...,
 		)
 	}
+	failed := new(atomic.Bool)
+	appended = append(appended, decor.Any(func(decor.Statistics) string {
+		if failed.Load() {
+			return " [failed]"
+		}
+		return ""
+	}))
 	p := mpb.NewWithContext(ctx, append([]mpb.ContainerOption{
 		mpb.WithOutput(opts.Stderr),
 		mpb.WithRefreshRate(refreshRate),
@@ -1015,7 +1243,11 @@ func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 	} else {
 		barOpts = append(barOpts, mpb.BarFillerTrim())
 	}
-	bar, err := mpbAddBar(p, opts.Total, filler.Build(), barOpts...)
+	// mpb completes a bar created with a positive total as soon as it reaches
+	// it, and ignores SetTotal and Abort afterwards. The bar is created
+	// without a size and given it below, so only Finish completes it: Finish
+	// can still mark it "[failed]", and SetTotal can still change its size.
+	bar, err := mpbAddBar(p, 0, filler.Build(), barOpts...)
 	if err != nil {
 		// mpb.ErrDone: the context was canceled while the bar was being added.
 		// Shutdown stops the container together with its goroutines.
@@ -1023,9 +1255,15 @@ func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 		removeTTYBar(p)
 		return noopProgressBar{}
 	}
-	return &mpbProgressBar{
-		p: p, bar: bar, indeterminate: opts.Total <= 0, lastIncr: createdAt,
+	if opts.Total > 0 {
+		bar.SetTotal(opts.Total, false)
 	}
+	m := &mpbProgressBar{
+		p: p, bar: bar, indeterminate: opts.Total <= 0, lastIncr: createdAt,
+		failed: failed,
+	}
+	m.cleanup = runtime.AddCleanup(m, abandonTTYBar, abandonedBar{p: p, bar: bar})
+	return m
 }
 
 // mpbElementDecorators returns the decorators of the selected elements split
@@ -1051,13 +1289,27 @@ func mpbElementDecorators(
 		tail = append(tail, decor.NewPercentage("%d"))
 	}
 	if elements.has(ProgressElementETA) {
-		tail = append(tail, decor.EwmaETA(decor.ET_STYLE_GO, 60))
+		tail = append(tail, clampedETA{decor.EwmaETA(decor.ET_STYLE_GO, 60)})
 	}
 	if !elements.has(ProgressElementBar) {
 		return spacedDecorators(append(head, tail...)), nil
 	}
 	return spacedDecorators(head), spacedDecorators(tail)
 }
+
+// clampedETA shows a zero estimate once the bar has counted more bytes than
+// its size: mpb would subtract past the size and print a negative one.
+type clampedETA struct{ decor.Decorator }
+
+func (d clampedETA) Decor(s decor.Statistics) (string, int) {
+	if s.Current > s.Total {
+		s.Current = s.Total
+	}
+	return d.Decorator.Decor(s)
+}
+
+// Unwrap lets mpb feed the EWMA samples to the wrapped decorator.
+func (d clampedETA) Unwrap() decor.Decorator { return d.Decorator }
 
 // spacedDecorators interleaves ds with single-space separators.
 func spacedDecorators(ds []decor.Decorator) []decor.Decorator {
