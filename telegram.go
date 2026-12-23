@@ -20,8 +20,6 @@ import (
 	"github.com/go-telegram/bot/models"
 )
 
-var telegramPause = waitTelegram
-
 // TelegramAPIError represents an unsuccessful Telegram API response.
 type TelegramAPIError struct {
 	// Code is Telegram's error_code or the unsuccessful HTTP status.
@@ -137,8 +135,8 @@ func (c *TelegramClient) SendRichPost(ctx context.Context, opts ...PostOption) e
 	if strings.TrimSpace(p.markdown) == "" {
 		return fmt.Errorf("SendRichPost: markdown: %w", ErrMissingOption)
 	}
-	return retryAPI(ctx, RetryOptions{Name: "Telegram rich post", BackoffOptions: c.backoff,
-		Stderr: c.stderr, IdleCloser: transportIdleCloser(c.http)}, telegramPause,
+	return Retry(ctx, RetryOptions{Name: "Telegram rich post", BackoffOptions: c.backoff,
+		Stderr: c.stderr, IdleCloser: transportIdleCloser(c.http)},
 		func(ctx context.Context) error {
 			err := c.sendPost(ctx, p)
 			var api *TelegramAPIError
@@ -151,16 +149,6 @@ func (c *TelegramClient) SendRichPost(ctx context.Context, opts ...PostOption) e
 			}
 			return err
 		})
-}
-func waitTelegram(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 func (c *TelegramClient) sendPost(ctx context.Context, p *postConfig) error {
 	rich := models.InputRichMessage{Markdown: p.markdown}

@@ -330,18 +330,19 @@ func TestTelegramRetryAfterDoesNotLeak(t *testing.T) {
 	}))
 	defer server.Close()
 	var pauses []time.Duration
-	original := telegramPause
-	telegramPause = func(_ context.Context, delay time.Duration) error {
+	original := retryWait
+	retryWait = func(_ context.Context, delay time.Duration) error {
 		pauses = append(pauses, delay)
 		return nil
 	}
-	t.Cleanup(func() { telegramPause = original })
+	t.Cleanup(func() { retryWait = original })
 	backoff := fastBackoff()
 	backoff.MaxRetriesTime = time.Minute
 	c := telegramTestClient(t, server, backoff)
 	err := c.SendRichPost(context.Background(), WithPostChat("x"),
 		WithPostMarkdown("notes"))
-	if err != nil || calls != 3 || len(pauses) != 1 || pauses[0] != 10*time.Second {
+	if err != nil || calls != 3 || len(pauses) != 2 ||
+		pauses[0] != 10*time.Second+time.Millisecond || pauses[1] != time.Millisecond {
 		t.Fatalf("retry_after leaked to unrelated errors: %v %d %v", err, calls, pauses)
 	}
 }
@@ -355,12 +356,12 @@ func TestTelegramRetryAfterOverBudget(t *testing.T) {
 			`{"ok":false,"error_code":429,"parameters":{"retry_after":3600}}`)
 	}))
 	defer server.Close()
-	original := telegramPause
-	telegramPause = func(context.Context, time.Duration) error {
+	original := retryWait
+	retryWait = func(context.Context, time.Duration) error {
 		t.Fatal("pause exceeds the retry budget")
 		return nil
 	}
-	t.Cleanup(func() { telegramPause = original })
+	t.Cleanup(func() { retryWait = original })
 	c := telegramTestClient(t, server, fastBackoff())
 	err := c.SendRichPost(context.Background(), WithPostChat("x"),
 		WithPostMarkdown("notes"))
@@ -369,15 +370,7 @@ func TestTelegramRetryAfterOverBudget(t *testing.T) {
 		t.Fatalf("over-budget retry_after: %v %d", err, calls)
 	}
 }
-func Test_waitTelegram(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := waitTelegram(ctx, time.Hour); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	if err := waitTelegram(context.Background(), time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+func TestTelegramRetryAfterCanceled(t *testing.T) {
 	server := httptest.NewServer(
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(429)

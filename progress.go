@@ -4,14 +4,17 @@ package ci
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/vbauerster/mpb/v8"
 	"github.com/vbauerster/mpb/v8/decor"
@@ -512,10 +515,19 @@ func useCIRenderer(stderr io.Writer, ciMode *bool) bool {
 		return *ciMode
 	}
 	f, ok := stderr.(*os.File)
-	if !ok {
-		return true
+	return !ok || !isTerminal(f)
+}
+
+// isTerminal reports whether f is a terminal. The descriptor is read through
+// SyscallConn: Fd would switch a pipe to blocking mode and drop its deadlines.
+func isTerminal(f *os.File) bool {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return false
 	}
-	return !term.IsTerminal(int(f.Fd()))
+	tty := false
+	_ = rc.Control(func(fd uintptr) { tty = term.IsTerminal(int(fd)) })
+	return tty
 }
 
 // ProgressOptions configures ProgressBar behavior. Zero values reproduce the
@@ -820,6 +832,7 @@ func (m *mpbProgressBar) Finish(err error) {
 		m.bar.Abort(false)
 	}
 	m.p.Wait()
+	removeTTYBar(m.p)
 }
 
 // NewProgressBar assembles a ProgressBar, choosing between mpb and the CI
@@ -854,6 +867,83 @@ var mpbContainerOptions []mpb.ContainerOption
 // mpbAddBar adds the bar to its mpb container. Tests replace it to cancel the
 // context between creating the container and adding the bar.
 var mpbAddBar = (*mpb.Progress).Add
+
+// ttyBar is an mpb container drawing on w.
+type ttyBar struct {
+	w io.Writer
+	p *mpb.Progress
+}
+
+// ttyBars lists the containers that draw, newest last, so logLine can print
+// above a bar instead of through it. Outside tests only terminals get here, so
+// comparing their writers with any other writer never panics.
+var (
+	ttyBarsMu sync.Mutex
+	ttyBars   []ttyBar
+)
+
+// mpbDraws mirrors mpb, which draws on a terminal and elsewhere only with auto
+// refresh, requested solely by tests through mpbContainerOptions. A line given
+// to a container that never draws would be lost.
+func mpbDraws(w io.Writer) bool {
+	if len(mpbContainerOptions) > 0 {
+		return true
+	}
+	f, ok := w.(*os.File)
+	return ok && isTerminal(f)
+}
+
+func addTTYBar(w io.Writer, p *mpb.Progress) {
+	ttyBarsMu.Lock()
+	defer ttyBarsMu.Unlock()
+	ttyBars = append(ttyBars, ttyBar{w: w, p: p})
+}
+
+func removeTTYBar(p *mpb.Progress) {
+	ttyBarsMu.Lock()
+	defer ttyBarsMu.Unlock()
+	ttyBars = slices.DeleteFunc(ttyBars, func(b ttyBar) bool { return b.p == p })
+}
+
+// logLine writes a complete log line to w through its Write. While a bar draws
+// on w, the newest running container prints the line above it with control
+// characters replaced. A container that is done is dropped after its final
+// frame, which would erase a line written before it. The registry lock is held
+// only for writers a bar can draw on; write errors are ignored.
+func logLine(w io.Writer, line string) {
+	if !mpbDraws(w) {
+		_, _ = w.Write([]byte(line))
+		return
+	}
+	ttyBarsMu.Lock()
+	defer ttyBarsMu.Unlock()
+	for i := len(ttyBars) - 1; i >= 0; i-- {
+		b := ttyBars[i]
+		if b.w != w {
+			continue
+		}
+		_, err := b.p.Write([]byte(sanitizeTTYLine(line)))
+		if !errors.Is(err, mpb.ErrDone) {
+			return
+		}
+		// The container stops on a canceled context or in Finish; Shutdown
+		// returns once its final frame is drawn.
+		b.p.Shutdown()
+		ttyBars = slices.Delete(ttyBars, i, i+1)
+	}
+	_, _ = w.Write([]byte(line))
+}
+
+// sanitizeTTYLine turns CRLF into LF and every other control character into a
+// space, keeping the line breaks of the message.
+func sanitizeTTYLine(line string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ReplaceAll(line, "\r\n", "\n"))
+}
 
 func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 	if ctx == nil {
@@ -906,6 +996,11 @@ func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 		mpb.WithOutput(opts.Stderr),
 		mpb.WithRefreshRate(refreshRate),
 	}, mpbContainerOptions...)...)
+	// Adding the bar starts drawing, so the container is registered first and
+	// no logLine call can write directly past a bar that already draws.
+	if mpbDraws(opts.Stderr) {
+		addTTYBar(opts.Stderr, p)
+	}
 	barOpts := []mpb.BarOption{
 		mpb.PrependDecorators(prepend...),
 		mpb.AppendDecorators(appended...),
@@ -925,6 +1020,7 @@ func newProgress(ctx context.Context, cfg progressConfig) ProgressBar {
 		// mpb.ErrDone: the context was canceled while the bar was being added.
 		// Shutdown stops the container together with its goroutines.
 		p.Shutdown()
+		removeTTYBar(p)
 		return noopProgressBar{}
 	}
 	return &mpbProgressBar{

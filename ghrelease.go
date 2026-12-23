@@ -33,9 +33,6 @@ var requestWriteTimeout = defaultStallTimeout
 // releaseProgressBar allows tests to inspect the final upload error.
 var releaseProgressBar = NewProgressBar
 
-// githubPause allows tests to observe rate-limit waits without sleeping.
-var githubPause = waitTelegram
-
 // Release is GitHub release metadata.
 type Release struct {
 	// ID is the repository-local release identifier.
@@ -522,61 +519,6 @@ func isGitHubStatus(err error, code int) bool {
 	return errors.As(err, &api) && api.StatusCode == code
 }
 
-// stopRetry allows new APIs to short-circuit Retry without changing its public API.
-type stopRetry struct{ error }
-
-// retryPause asks retryAPI to wait a server-requested delay before the next attempt.
-type retryPause struct {
-	error
-	delay time.Duration
-}
-
-// retryAPI keeps Retry backoff sleeps and server-requested pauses within one
-// MaxRetriesTime budget, because Retry itself only accounts for its backoff.
-func retryAPI(ctx context.Context, opts RetryOptions,
-	pause func(context.Context, time.Duration) error, fn func(context.Context) error) error {
-	applyRetryDefaults(&opts)
-	var permanent error
-	var waited, pending time.Duration
-	attempt := 0
-	err := Retry(ctx, opts, func(ctx context.Context) error {
-		if pending > 0 {
-			if err := pause(ctx, pending); err != nil {
-				permanent = err
-				return nil
-			}
-		}
-		pending = 0
-		err := fn(ctx)
-		if err == nil {
-			return nil
-		}
-		var stop *stopRetry
-		if errors.As(err, &stop) {
-			permanent = stop.error
-			return nil
-		}
-		var extra time.Duration
-		var requested *retryPause
-		if errors.As(err, &requested) {
-			err, extra = requested.error, max(requested.delay, 0)
-		}
-		wait := backoffDelay(attempt, &opts) + extra
-		attempt++
-		if waited+wait > opts.MaxRetriesTime {
-			permanent = err
-			return nil
-		}
-		waited += wait
-		pending = extra
-		return err
-	})
-	if permanent != nil {
-		return permanent
-	}
-	return err
-}
-
 // requestUnsent reports a failed connection, so the server never received the request.
 func requestUnsent(err error) bool {
 	var op *net.OpError
@@ -629,8 +571,8 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 	var next string
 	// POST is not idempotent, so a lost response must not trigger a duplicate.
 	once := method == http.MethodPost
-	err := retryAPI(ctx, RetryOptions{Name: "GitHub " + method, BackoffOptions: c.backoff,
-		Stderr: c.stderr, IdleCloser: transportIdleCloser(c.http)}, githubPause,
+	err := Retry(ctx, RetryOptions{Name: "GitHub " + method, BackoffOptions: c.backoff,
+		Stderr: c.stderr, IdleCloser: transportIdleCloser(c.http)},
 		func(ctx context.Context) (err error) {
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()

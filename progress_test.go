@@ -21,6 +21,37 @@ import (
 
 func ptrBool(b bool) *bool { return &b }
 
+// checkPipeDeadline fails t unless a pipe passed to use still honors a write
+// deadline afterwards. Nobody reads the pipe, so a write past its buffer ends
+// at the deadline, unless Fd has switched the pipe to blocking mode.
+func checkPipeDeadline(t *testing.T, use func(w *os.File)) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	use(w)
+	if err := w.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.Write(make([]byte, 1<<20))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("Write to a full pipe = %v, want %v",
+				err, os.ErrDeadlineExceeded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Write to a full pipe ignored the deadline")
+	}
+}
+
 func Test_useCIRenderer(t *testing.T) {
 	trueVal, falseVal := true, false
 	t.Run("CIMode forced true", func(t *testing.T) {
@@ -47,6 +78,18 @@ func Test_useCIRenderer(t *testing.T) {
 		defer f.Close()
 		if !useCIRenderer(f, nil) {
 			t.Error("expected true for non-tty os.File")
+		}
+	})
+	t.Run("a pipe keeps its write deadline", func(t *testing.T) {
+		checkPipeDeadline(t, func(w *os.File) {
+			if !useCIRenderer(w, nil) {
+				t.Error("expected true for a pipe")
+			}
+		})
+	})
+	t.Run("nil os.File is CI", func(t *testing.T) {
+		if !useCIRenderer((*os.File)(nil), nil) {
+			t.Error("expected true for nil *os.File")
 		}
 	})
 }
@@ -2197,4 +2240,189 @@ func waitGoroutines(t *testing.T, want int) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// prefixWriter marks every Write; the WriteString it gets from bytes.Buffer
+// would skip the mark.
+type prefixWriter struct{ bytes.Buffer }
+
+func (w *prefixWriter) Write(b []byte) (int, error) {
+	w.WriteString("> ")
+	return w.Buffer.Write(b)
+}
+
+func Test_logLine(t *testing.T) {
+	// mpb renders into the non-terminal buffers only with auto refresh.
+	mpbContainerOptions = []mpb.ContainerOption{mpb.WithAutoRefresh()}
+	defer func() { mpbContainerOptions = nil }()
+	newBar := func(out io.Writer) ProgressBar {
+		return NewProgressBar(context.Background(), ProgressOptions{
+			Stderr: out, CIMode: ptrBool(false), Total: -1,
+		})
+	}
+	const line = "==> x failed: a\rb\x1b[2Kc\r\n"
+	t.Run("above a bar the line is sanitized, elsewhere it is raw", func(t *testing.T) {
+		out, other := &bytes.Buffer{}, &bytes.Buffer{}
+		bar := newBar(out)
+		logLine(out, line)
+		logLine(other, line)
+		bar.Finish(nil)
+		const clean = "==> x failed: a b [2Kc\n"
+		got := out.String()
+		if !strings.Contains(got, clean) || strings.Contains(got, "a\rb") {
+			t.Errorf("output with a bar = %q, want it to contain %q", got, clean)
+		}
+		if other.String() != line {
+			t.Errorf("output without a bar = %q, want %q", other.String(), line)
+		}
+		logLine(out, line)
+		if !strings.HasSuffix(out.String(), line) {
+			t.Errorf("output after Finish = %q, want suffix %q", out.String(), line)
+		}
+	})
+	t.Run("a finished container falls back to the writer", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		p := mpb.New(mpb.WithOutput(io.Discard))
+		p.Wait()
+		addTTYBar(out, p)
+		defer removeTTYBar(p)
+		logLine(out, line)
+		if out.String() != line {
+			t.Errorf("output = %q, want %q", out.String(), line)
+		}
+	})
+	t.Run("a finished newer container yields to an older bar", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		// The older bar draws only in Finish, so a line written past it is in
+		// out before Finish.
+		bar := NewProgressBar(context.Background(), ProgressOptions{
+			Stderr: out, CIMode: ptrBool(false), Total: -1, RefreshRate: time.Hour,
+		})
+		p := mpb.New(mpb.WithOutput(io.Discard))
+		p.Wait()
+		addTTYBar(out, p)
+		defer removeTTYBar(p)
+		logLine(out, line)
+		before := out.String()
+		bar.Finish(nil)
+		const clean = "==> x failed: a b [2Kc\n"
+		got := out.String()
+		if before != "" || !strings.Contains(got, clean) ||
+			strings.Contains(got, "a\rb") {
+			t.Errorf("output = %q then %q, want empty then %q", before, got, clean)
+		}
+	})
+	t.Run("a line without a bar goes through Write", func(t *testing.T) {
+		for _, opts := range [][]mpb.ContainerOption{nil, mpbContainerOptions} {
+			saved := mpbContainerOptions
+			mpbContainerOptions = opts
+			w := &prefixWriter{}
+			logLine(w, line)
+			mpbContainerOptions = saved
+			if got := w.String(); got != "> "+line {
+				t.Errorf("output = %q, want %q", got, "> "+line)
+			}
+		}
+	})
+	t.Run("a writer no bar draws on is written without the lock", func(t *testing.T) {
+		saved := mpbContainerOptions
+		mpbContainerOptions = nil
+		defer func() { mpbContainerOptions = saved }()
+		w := writerFunc(func(b []byte) (int, error) {
+			logLine(io.Discard, "nested\n")
+			return len(b), nil
+		})
+		done := make(chan struct{})
+		go func() {
+			logLine(w, line)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("logLine blocked on a writer that logs a line itself")
+		}
+	})
+	t.Run("a canceled bar draws its final frame before the line", func(t *testing.T) {
+		const clean = "==> x failed: a b [2Kc\n"
+		for range 100 {
+			out := &bytes.Buffer{}
+			ctx, cancel := context.WithCancel(context.Background())
+			bar := NewProgressBar(ctx, ProgressOptions{
+				Stderr: out, CIMode: ptrBool(false), Total: -1,
+			})
+			cancel()
+			logLine(out, line)
+			bar.Finish(nil)
+			// The line either went through the bar or was written after its
+			// final frame, which would erase it on a terminal.
+			got := out.String()
+			if !strings.HasSuffix(got, line) && !strings.Contains(got, clean) {
+				t.Fatalf("output = %q, want suffix %q or %q above the bar",
+					got, line, clean)
+			}
+		}
+	})
+	t.Run("a container stopped without Finish leaves the registry", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		ctx, cancel := context.WithCancel(context.Background())
+		bar := NewProgressBar(ctx, ProgressOptions{
+			Stderr: out, CIMode: ptrBool(false), Total: -1,
+		}).(*mpbProgressBar)
+		cancel()
+		bar.p.Shutdown()
+		logLine(out, line)
+		ttyBarsMu.Lock()
+		registered := false
+		for _, b := range ttyBars {
+			registered = registered || b.p == bar.p
+		}
+		ttyBarsMu.Unlock()
+		if registered || !strings.HasSuffix(out.String(), line) {
+			t.Errorf("registered = %v, output %q, want false and suffix %q",
+				registered, out.String(), line)
+		}
+	})
+	t.Run("a pipe keeps its write deadline", func(t *testing.T) {
+		saved := mpbContainerOptions
+		mpbContainerOptions = nil
+		defer func() { mpbContainerOptions = saved }()
+		checkPipeDeadline(t, func(w *os.File) { logLine(w, "x\n") })
+		if mpbDraws((*os.File)(nil)) {
+			t.Error("mpbDraws(nil *os.File) = true, want false")
+		}
+	})
+	t.Run("Retry prints above the bar", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		bar := newBar(out)
+		calls := 0
+		err := Retry(context.Background(), RetryOptions{Name: "x", Stderr: out,
+			BackoffOptions: BackoffOptions{MaxRetriesTime: time.Second,
+				BackoffInitial: time.Millisecond, BackoffStep: time.Millisecond,
+				BackoffCap: time.Millisecond}}, func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return errors.New("a\rb")
+			}
+			return nil
+		})
+		bar.Finish(nil)
+		const want = "==> x failed: a b, sleep 1ms, elapsed 0s of 1s\n"
+		if err != nil || !strings.Contains(out.String(), want) {
+			t.Errorf("Retry() = %v, output %q, want it to contain %q", err, out, want)
+		}
+	})
+	t.Run("the stall watchdog prints above the bar", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		bar := newBar(out)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		watchdog(ctx, cancel, &atomic.Bool{}, &atomic.Int64{}, time.Millisecond, 1, out,
+			"x\r")
+		bar.Finish(nil)
+		const want = "==> x : transfer stalled (<1 B in 1ms), aborting\n"
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output = %q, want it to contain %q", out.String(), want)
+		}
+	})
 }

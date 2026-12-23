@@ -424,11 +424,10 @@ func watchdog(
 		case <-ticker.C:
 			cur := counter.Load()
 			if cur-prev < limit {
-				fmt.Fprintf(
-					stderr,
+				logLine(stderr, fmt.Sprintf(
 					"==> %s: transfer stalled (<%d B in %s), aborting\n",
 					name, limit, window,
-				)
+				))
 				stalled.Store(true)
 				cancel()
 				return
@@ -443,107 +442,6 @@ func watchdog(
 // awaiting response headers re-dials instead of reusing the dead connection.
 type closeIdler interface {
 	CloseIdleConnections()
-}
-
-// RetryOptions controls Retry. Zero values fall back to the same defaults
-// FetchURL and FetchGitHubRelease use today.
-type RetryOptions struct {
-	// Name labels the operation in retry log lines.
-	Name string
-	// BackoffOptions carries the retry/backoff schedule knobs shared with
-	// DownloadOptions and FetchOptions.
-	BackoffOptions
-	// Stderr receives retry warnings. Defaults to os.Stderr.
-	Stderr io.Writer
-	// IdleCloser, when non-nil, has its idle connections closed after each
-	// failed attempt so the next attempt re-dials. *http.Transport satisfies
-	// this. Zero value keeps the previous behavior.
-	IdleCloser closeIdler
-}
-
-// applyRetryDefaults fills the zero-value fields of opts with their documented
-// defaults. It is safe to call more than once.
-func applyRetryDefaults(opts *RetryOptions) {
-	applyBackoffDefaults(&opts.BackoffOptions)
-	if opts.Stderr == nil {
-		opts.Stderr = os.Stderr
-	}
-}
-
-// backoffDelay returns the sleep duration for the given attempt (0-indexed).
-// The schedule rises by BackoffStep every BackoffStepAttempts attempts up to
-// BackoffCap, then resets to BackoffInitial — giving short bursts at each
-// level before backing off further. It mirrors the algorithm from the
-// ai-review retry-backoff patch.
-func backoffDelay(attempt int, opts *RetryOptions) time.Duration {
-	step := opts.BackoffStep
-	block := opts.BackoffStepAttempts
-	// capBlocks is the number of rising blocks needed to reach the cap; the
-	// full cycle adds one extra block of cap-level attempts before resetting.
-	capBlocks := int(opts.BackoffCap / step)
-	cycle := (capBlocks + 1) * block
-	delay := time.Duration((attempt%cycle)/block)*step + opts.BackoffInitial
-	if delay > opts.BackoffCap {
-		delay = opts.BackoffCap
-	}
-	return delay
-}
-
-// Retry runs fn, retrying on error with the block-wise backoff schedule
-// (see backoffDelay) until it succeeds, ctx is done, or the cumulative
-// backoff sleep would exceed MaxRetriesTime.
-func Retry(
-	ctx context.Context, opts RetryOptions, fn func(context.Context) error,
-) error {
-	applyRetryDefaults(&opts)
-	var waited time.Duration
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		lastErr := fn(ctx)
-		if lastErr == nil {
-			return nil
-		}
-		delay := backoffDelay(attempt, &opts)
-		// A non-positive budget disables retries; otherwise stop once the
-		// next sleep would push the cumulative wait past the budget.
-		if opts.MaxRetriesTime <= 0 || waited+delay > opts.MaxRetriesTime {
-			return lastErr
-		}
-		// Drop pooled idle connections so the next attempt re-dials instead
-		// of reusing a connection left dead by a request that hung awaiting
-		// response headers.
-		if opts.IdleCloser != nil {
-			opts.IdleCloser.CloseIdleConnections()
-		}
-		fmt.Fprintf(
-			opts.Stderr,
-			"==> %s failed: %v, sleep %s, elapsed %s of %s\n",
-			opts.Name, lastErr, delay, waited, opts.MaxRetriesTime,
-		)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
-		}
-		waited += delay
-	}
-}
-
-// retry adapts the download-specific DownloadOptions to the exported Retry
-// building block, preserving the historical "==> {Name}: {action} failed"
-// log format used by FetchURL and FetchGitHubRelease.
-func retry(
-	ctx context.Context, opts *DownloadOptions, action string,
-	fn func(context.Context) error,
-) error {
-	return Retry(ctx, RetryOptions{
-		Name:           opts.Name + ": " + action,
-		BackoffOptions: opts.BackoffOptions,
-		Stderr:         opts.Stderr,
-		IdleCloser:     transportIdleCloser(opts.HTTPClient),
-	}, fn)
 }
 
 // transportIdleCloser returns the client's transport as a closeIdler when it

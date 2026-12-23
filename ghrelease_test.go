@@ -758,12 +758,12 @@ func TestGitHubClient_request(t *testing.T) {
 	ctx := context.Background()
 	var pauses []time.Duration
 	var pauseErr error
-	original := githubPause
-	githubPause = func(_ context.Context, delay time.Duration) error {
+	original := retryWait
+	retryWait = func(_ context.Context, delay time.Duration) error {
 		pauses = append(pauses, delay)
 		return pauseErr
 	}
-	t.Cleanup(func() { githubPause = original })
+	t.Cleanup(func() { retryWait = original })
 	for _, tt := range []struct {
 		code  int
 		rate  bool
@@ -1061,7 +1061,7 @@ func TestGitHubClient_request(t *testing.T) {
 				return
 			}
 			if calls != tt.calls || !errors.Is(err, tt.pauseErr) ||
-				len(pauses) != 1 || pauses[0] != time.Minute {
+				len(pauses) != 1 || pauses[0] != time.Minute+time.Millisecond {
 				t.Fatalf("calls %d err %v pauses %v", calls, err, pauses)
 			}
 		})
@@ -1392,58 +1392,6 @@ func Test_githubRateLimit(t *testing.T) {
 			// Reset-based waits shrink while the test runs.
 			if got1 > tt.want1 || got1 < tt.want1-time.Minute {
 				t.Errorf("githubRateLimit() got1 = %v, want %v", got1, tt.want1)
-			}
-		})
-	}
-}
-func Test_retryAPI(t *testing.T) {
-	failure := errors.New("failure")
-	fast := BackoffOptions{MaxRetriesTime: 10 * time.Millisecond,
-		BackoffInitial: time.Millisecond, BackoffStep: time.Millisecond,
-		BackoffCap: time.Millisecond}
-	tests := []struct {
-		name     string
-		opts     RetryOptions
-		results  []error
-		pauseErr error
-		calls    int
-		pauses   []time.Duration
-		wantErr  error
-	}{
-		{name: "success", results: []error{nil}, calls: 1},
-		{name: "stop", results: []error{&stopRetry{failure}}, calls: 1, wantErr: failure},
-		{name: "pause and backoff exceed budget", opts: RetryOptions{
-			BackoffOptions: BackoffOptions{MaxRetriesTime: 111 * time.Second,
-				BackoffInitial: time.Minute, BackoffCap: time.Minute}},
-			results: []error{&retryPause{failure, time.Minute}}, calls: 1, wantErr: failure},
-		{name: "pause counted for later backoff", opts: RetryOptions{BackoffOptions: fast},
-			results: []error{&retryPause{failure, 5 * time.Millisecond}, failure,
-				&retryPause{failure, 5 * time.Millisecond}},
-			calls: 3, pauses: []time.Duration{5 * time.Millisecond}, wantErr: failure},
-		{name: "negative pause", opts: RetryOptions{BackoffOptions: fast},
-			results: []error{&retryPause{failure, -time.Hour}, nil}, calls: 2},
-		{name: "pause canceled", opts: RetryOptions{BackoffOptions: fast},
-			results:  []error{&retryPause{failure, time.Millisecond}},
-			pauseErr: context.Canceled, calls: 1,
-			pauses: []time.Duration{time.Millisecond}, wantErr: context.Canceled},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var pauses []time.Duration
-			calls := 0
-			tt.opts.Stderr = io.Discard
-			err := retryAPI(context.Background(), tt.opts,
-				func(_ context.Context, delay time.Duration) error {
-					pauses = append(pauses, delay)
-					return tt.pauseErr
-				}, func(context.Context) error {
-					calls++
-					return tt.results[calls-1]
-				})
-			if !errors.Is(err, tt.wantErr) || (err == nil) != (tt.wantErr == nil) ||
-				calls != tt.calls || fmt.Sprint(pauses) != fmt.Sprint(tt.pauses) {
-				t.Errorf("retryAPI() error = %v, calls %d, pauses %v, want %v, %d, %v",
-					err, calls, pauses, tt.wantErr, tt.calls, tt.pauses)
 			}
 		})
 	}
