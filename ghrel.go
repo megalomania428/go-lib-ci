@@ -113,7 +113,8 @@ func (opts *FetchOptions) downloadOptions(wantDigest string) DownloadOptions {
 // FetchGitHubRelease downloads a single named asset from a GitHub release.
 // It returns the absolute path to the local file. Retries, low-speed watchdog
 // and sha256 verification (when the API exposes it) are applied automatically.
-// The AssetName must match exactly; no substitutions are performed.
+// The AssetName must match exactly; no substitutions are performed. An HTTP
+// error status gives an error that quotes up to 8192 bytes of the response body.
 func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) {
 	if opts.Repo == "" {
 		return "", errors.New(`repo required ("owner/name")`)
@@ -257,9 +258,9 @@ func fetchAsset(ctx context.Context, opts *FetchOptions) (*ghAsset, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		body, _ := errorBody(resp.Body)
 		return nil, fmt.Errorf(
-			"GET %s: %s: %s", url, resp.Status, strings.TrimSpace(string(body)),
+			"GET %s: %s: %s", url, resp.Status, body,
 		)
 	}
 	var rel ghRelease

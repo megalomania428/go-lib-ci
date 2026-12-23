@@ -1295,61 +1295,6 @@ func Test_fileExists(t *testing.T) {
 	}
 }
 
-func TestNewHTTPClient(t *testing.T) {
-	tests := []struct {
-		name           string
-		connectTimeout time.Duration
-		transport      http.RoundTripper
-	}{
-		{name: "default timeout", connectTimeout: 5 * time.Second},
-		{name: "zero timeout still produces a client", connectTimeout: 0},
-		{name: "non-Transport default does not panic", connectTimeout: 5 * time.Second,
-			transport: stubTransport{}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.transport != nil {
-				orig := http.DefaultTransport
-				t.Cleanup(func() { http.DefaultTransport = orig })
-				http.DefaultTransport = tt.transport
-			}
-			got := NewHTTPClient(tt.connectTimeout)
-			if got == nil {
-				t.Fatalf("NewHTTPClient() returned nil")
-			}
-			tr, ok := got.Transport.(*http.Transport)
-			if !ok {
-				t.Fatalf("expected *http.Transport, got %T", got.Transport)
-			}
-			if tr.TLSHandshakeTimeout != tt.connectTimeout {
-				t.Errorf("TLSHandshakeTimeout = %v, want %v", tr.TLSHandshakeTimeout,
-					tt.connectTimeout)
-			}
-			if tr.ResponseHeaderTimeout != tt.connectTimeout {
-				t.Errorf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout,
-					tt.connectTimeout)
-			}
-			if tr.DialContext == nil {
-				t.Errorf("DialContext must be set")
-			}
-			if !tr.DisableKeepAlives {
-				t.Errorf("DisableKeepAlives = false, want true")
-			}
-		})
-	}
-}
-
-func TestNewHTTPClientNoKeepAlive(t *testing.T) {
-	c := NewHTTPClient(5 * time.Second)
-	tr, ok := c.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("Transport = %T, want *http.Transport", c.Transport)
-	}
-	if !tr.DisableKeepAlives {
-		t.Fatal("DisableKeepAlives = false, want true")
-	}
-}
-
 func Test_downloadOnce_ciProgress(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 1024)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1735,26 +1680,6 @@ func Test_parseContentRangeTotal(t *testing.T) {
 			}
 		})
 	}
-}
-
-func Test_transportIdleCloser(t *testing.T) {
-	t.Run("nil client returns nil", func(t *testing.T) {
-		if transportIdleCloser(nil) != nil {
-			t.Error("expected nil for nil client")
-		}
-	})
-	t.Run("http.Transport is returned", func(t *testing.T) {
-		c := &http.Client{Transport: &http.Transport{}}
-		if transportIdleCloser(c) == nil {
-			t.Error("expected non-nil for *http.Transport")
-		}
-	})
-	t.Run("non-closeIdler transport returns nil", func(t *testing.T) {
-		c := &http.Client{Transport: stubTransport{}}
-		if transportIdleCloser(c) != nil {
-			t.Error("expected nil for transport without CloseIdleConnections")
-		}
-	})
 }
 
 // Test_downloadResumeSeedsCIRenderer resumes a download with the CI progress

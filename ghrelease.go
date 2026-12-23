@@ -10,25 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
-
-// responseStallTimeout allows tests to trigger a silent response body quickly.
-var responseStallTimeout = defaultStallTimeout
-
-// responseReadTimeout caps the whole body read; tests shorten it to hit the deadline.
-var responseReadTimeout = 2 * time.Minute
-
-// requestWriteTimeout fails a request write that makes no progress; tests shorten it.
-var requestWriteTimeout = defaultStallTimeout
 
 // releaseProgressBar allows tests to inspect the final upload error.
 var releaseProgressBar = NewProgressBar
@@ -166,35 +155,6 @@ func NewGitHubClient(opts ...GitHubOption) (*GitHubClient, error) {
 		c.stderr = os.Stderr
 	}
 	return c, nil
-}
-
-// newAPIHTTPClient bounds every request write, because ResponseHeaderTimeout starts only
-// after the body is sent and a peer that stops reading an upload would block Do forever.
-func newAPIHTTPClient() *http.Client {
-	h := NewHTTPClient(defaultConnectTimeout)
-	tr, _ := h.Transport.(*http.Transport)
-	dial := tr.DialContext
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := dial(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		return &writeDeadlineConn{Conn: conn, timeout: requestWriteTimeout}, nil
-	}
-	return h
-}
-
-// writeDeadlineConn fails a single write that stays blocked for longer than timeout.
-type writeDeadlineConn struct {
-	net.Conn
-	timeout time.Duration
-}
-
-func (c *writeDeadlineConn) Write(p []byte) (int, error) {
-	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
-		return 0, err
-	}
-	return c.Conn.Write(p)
 }
 
 type releaseConfig struct {
@@ -519,53 +479,6 @@ func isGitHubStatus(err error, code int) bool {
 	return errors.As(err, &api) && api.StatusCode == code
 }
 
-// requestUnsent reports a failed connection, so the server never received the request.
-func requestUnsent(err error) bool {
-	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
-}
-
-// stallBody cancels the request when the response body stays silent for longer than
-// timeout, because ResponseHeaderTimeout no longer applies once headers arrive. The
-// deadline is never reset, so a server dripping bytes cannot extend the read forever.
-type stallBody struct {
-	io.ReadCloser
-	timeout, limit  time.Duration
-	timer, deadline *time.Timer
-	stalled         atomic.Bool
-	expired         atomic.Bool
-}
-
-func newStallBody(body io.ReadCloser, cancel context.CancelFunc) *stallBody {
-	b := &stallBody{ReadCloser: body, timeout: responseStallTimeout,
-		limit: responseReadTimeout}
-	b.timer = time.AfterFunc(b.timeout, func() {
-		b.stalled.Store(true)
-		cancel()
-	})
-	b.deadline = time.AfterFunc(b.limit, func() {
-		b.expired.Store(true)
-		cancel()
-	})
-	return b
-}
-func (b *stallBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
-		b.timer.Reset(b.timeout)
-	}
-	if err != nil && b.stalled.Load() {
-		err = fmt.Errorf("response stalled for %s: %w", b.timeout, err)
-	} else if err != nil && b.expired.Load() {
-		err = fmt.Errorf("response read exceeded %s: %w", b.limit, err)
-	}
-	return n, err
-}
-func (b *stallBody) Close() error {
-	b.timer.Stop()
-	b.deadline.Stop()
-	return b.ReadCloser.Close()
-}
 func (c *GitHubClient) request(ctx context.Context, method, u string, payload []byte,
 	out any, file string, size int64) (string, error) {
 	var next string
@@ -609,7 +522,7 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 			resp.Body = newStallBody(resp.Body, cancel)
 			defer func() { _ = resp.Body.Close() }()
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				body, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+				body, err := errorBody(resp.Body)
 				if err != nil {
 					err = fmt.Errorf("read GitHub error: %w", err)
 					if once {
@@ -617,7 +530,7 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 					}
 					return err
 				}
-				api := &GitHubAPIError{resp.StatusCode, strings.TrimSpace(string(body))}
+				api := &GitHubAPIError{resp.StatusCode, body}
 				if once && (resp.StatusCode >= 500 || resp.StatusCode == 408) {
 					return &stopRetry{api}
 				}
@@ -648,8 +561,7 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 // githubRateLimit reports a primary or secondary rate limit and the wait GitHub requests.
 func githubRateLimit(h http.Header) (bool, time.Duration) {
 	if after := h.Get("Retry-After"); after != "" {
-		seconds, _ := strconv.Atoi(after)
-		return true, time.Duration(seconds) * time.Second
+		return true, retryAfter(after)
 	}
 	if h.Get("X-RateLimit-Remaining") != "0" {
 		return false, 0

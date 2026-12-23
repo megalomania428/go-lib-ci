@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -189,7 +188,8 @@ func applyDownloadDefaults(opts *DownloadOptions) {
 // FetchURL downloads a single file from an http/https URL to dest with the
 // same retries, low-speed watchdog, sha256 verification and curl-like
 // progress bar used for GitHub release assets. The parent directory of dest
-// must already exist. It returns dest on success.
+// must already exist. It returns dest on success. An HTTP error status gives an
+// error that quotes up to 8192 bytes of the response body.
 func FetchURL(ctx context.Context, url, dest string, opts DownloadOptions) (string,
 	error) {
 	if url == "" {
@@ -280,9 +280,9 @@ func downloadOnce(
 	}
 	if resp.StatusCode != http.StatusOK &&
 		resp.StatusCode != http.StatusPartialContent {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		body, _ := errorBody(resp.Body)
 		return fmt.Errorf(
-			"GET %s: %s: %s", url, resp.Status, strings.TrimSpace(string(body)),
+			"GET %s: %s: %s", url, resp.Status, body,
 		)
 	}
 	// Resume only when we asked for a range and the server honored it with
@@ -437,27 +437,6 @@ func watchdog(
 	}
 }
 
-// closeIdler is implemented by *http.Transport and lets Retry drop pooled
-// idle connections between attempts, so a retry after a request that hung
-// awaiting response headers re-dials instead of reusing the dead connection.
-type closeIdler interface {
-	CloseIdleConnections()
-}
-
-// transportIdleCloser returns the client's transport as a closeIdler when it
-// implements CloseIdleConnections (as *http.Transport does), so Retry can drop
-// pooled idle connections between attempts. It returns nil otherwise, which
-// keeps the previous behavior.
-func transportIdleCloser(client *http.Client) closeIdler {
-	if client == nil {
-		return nil
-	}
-	if c, ok := client.Transport.(closeIdler); ok {
-		return c
-	}
-	return nil
-}
-
 func sha256File(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -477,33 +456,4 @@ func fileExists(path string) bool {
 		return false
 	}
 	return !info.IsDir()
-}
-
-// NewHTTPClient builds an *http.Client tuned for the same reliability
-// primitives FetchURL and FetchGitHubRelease use: it clones
-// http.DefaultTransport, sets ResponseHeaderTimeout and TLSHandshakeTimeout to
-// connectTimeout, and dials with a matching net.Dialer. Consumers that need a
-// CheckRedirect override clone the returned
-// client's Transport and set their own CheckRedirect.
-//
-// Keep-alive is deliberately disabled: every request opens a fresh connection
-// (and a fresh proxy CONNECT). The library's network calls are sequential with
-// backoff between attempts, so connection reuse buys nothing; worse, a request
-// that hangs awaiting response headers leaves the dead connection in the idle
-// pool, and the next Retry attempt would reuse it instead of re-dialing.
-// Disabling keep-alive forces the retry to rebuild the connection.
-func NewHTTPClient(connectTimeout time.Duration) *http.Client {
-	defaultTr, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		defaultTr = &http.Transport{}
-	}
-	tr := defaultTr.Clone()
-	tr.ResponseHeaderTimeout = connectTimeout
-	tr.TLSHandshakeTimeout = connectTimeout
-	dialer := &net.Dialer{
-		Timeout: connectTimeout,
-	}
-	tr.DialContext = dialer.DialContext
-	tr.DisableKeepAlives = true
-	return &http.Client{Transport: tr}
 }
