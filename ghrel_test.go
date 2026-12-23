@@ -719,9 +719,8 @@ func TestFetchGitHubReleaseRetryAfter(t *testing.T) {
 	if _, err := FetchGitHubRelease(context.Background(), opts); err != nil {
 		t.Fatalf("FetchGitHubRelease: %v", err)
 	}
-	// The retry line reports only the backoff sleep, so the server pause is seen
-	// through retryWait.
-	line := "==> GitHub GET failed: GitHub API 429: slow down, sleep 1ms,"
+	// The log includes the server pause so users can account for the full delay.
+	line := "==> GitHub GET failed: GitHub API 429: slow down, sleep 2.001s,"
 	if !strings.Contains(stderr.String(), line) {
 		t.Errorf("stderr = %q, want the lookup retry line %q", stderr.String(), line)
 	}

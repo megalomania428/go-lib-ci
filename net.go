@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -181,44 +181,125 @@ func requestUnsent(err error) bool {
 	return errors.As(err, &op) && op.Op == "dial"
 }
 
-// stallBody cancels the request when the response body stays silent for longer than
-// timeout, because ResponseHeaderTimeout no longer applies once headers arrive. The
-// deadline is never reset, so a server dripping bytes cannot extend the read forever.
+// stallBody cancels a request when a Read stalls or the total time since headers
+// runs out. The fixed limit catches slow drips; timing silence only during Read
+// avoids penalizing slow consumers.
+//
+// A timeout discards late bytes unless the read also reports EOF, which marks
+// a complete body.
 type stallBody struct {
 	io.ReadCloser
-	timeout, limit  time.Duration
-	timer, deadline *time.Timer
-	stalled         atomic.Bool
-	expired         atomic.Bool
+	timeout, limit time.Duration
+	cancel         context.CancelFunc
+	// end is when limit runs out; deadline cancels the request at end.
+	end      time.Time
+	deadline *time.Timer
+	mu       sync.Mutex
+	// wait is the silence deadline of the read in progress, nil between reads.
+	wait *time.Time
+	// cause is the first watchdog failure; once set, every read returns it.
+	cause error
 }
 
 func newStallBody(body io.ReadCloser, cancel context.CancelFunc) *stallBody {
 	b := &stallBody{ReadCloser: body, timeout: responseStallTimeout,
-		limit: responseReadTimeout}
-	b.timer = time.AfterFunc(b.timeout, func() {
-		b.stalled.Store(true)
-		cancel()
-	})
-	b.deadline = time.AfterFunc(b.limit, func() {
-		b.expired.Store(true)
-		cancel()
-	})
+		limit: responseReadTimeout, cancel: cancel}
+	b.end = time.Now().Add(b.limit)
+	b.deadline = time.AfterFunc(b.limit, func() { b.trip(nil) })
 	return b
 }
-func (b *stallBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
-		b.timer.Reset(b.timeout)
-	}
-	if err != nil && b.stalled.Load() {
-		err = fmt.Errorf("response stalled for %s: %w", b.timeout, err)
-	} else if err != nil && b.expired.Load() {
-		err = fmt.Errorf("response read exceeded %s: %w", b.limit, err)
-	}
-	return n, err
+
+func (b *stallBody) expired() error {
+	return errors.New("response read exceeded " + b.limit.String())
 }
+
+func (b *stallBody) stalled() error {
+	return errors.New("response stalled for " + b.timeout.String())
+}
+
+// overdue names the cause for the deadlines that have passed by now, wait being the
+// silence deadline of the read or nil; the earlier deadline wins and the limit wins
+// a tie. It returns nil while no deadline has passed.
+func (b *stallBody) overdue(now time.Time, wait *time.Time) error {
+	if wait != nil && !now.Before(*wait) && wait.Before(b.end) {
+		return b.stalled()
+	}
+	if !now.Before(b.end) {
+		return b.expired()
+	}
+	return nil
+}
+
+// trip ignores stale silence timers by matching the read's wait pointer (nil for
+// the overall limit). Callback order is unpredictable, so the earlier deadline
+// determines the cause and the limit wins ties.
+func (b *stallBody) trip(wait *time.Time) {
+	b.mu.Lock()
+	if wait != nil && wait != b.wait {
+		b.mu.Unlock()
+		return
+	}
+	if b.cause == nil {
+		b.cause = b.expired()
+		if b.wait != nil && b.wait.Before(b.end) {
+			b.cause = b.stalled()
+		}
+	}
+	b.mu.Unlock()
+	b.cancel()
+}
+
+func (b *stallBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	// A busy consumer may come back past the limit with data ready; the limit still
+	// applies, and it cancels the request even when its timer has not run yet.
+	late := b.cause == nil
+	if late {
+		b.cause = b.overdue(time.Now(), nil)
+		late = b.cause != nil
+	}
+	if cause := b.cause; cause != nil {
+		b.mu.Unlock()
+		if late {
+			b.cancel()
+		}
+		return 0, cause
+	}
+	// Silence counts only while a read waits, so a slow consumer never stalls a body
+	// that has already arrived; every read gets its own timer.
+	wait := time.Now().Add(b.timeout)
+	b.wait = &wait
+	silence := time.AfterFunc(b.timeout, func() { b.trip(&wait) })
+	b.mu.Unlock()
+	n, err := b.ReadCloser.Read(p)
+	silence.Stop()
+	b.mu.Lock()
+	b.wait = nil
+	// A timer may run late under load, so a deadline that passed during the read
+	// applies even when its callback has not run yet; the end of the body is not late.
+	late = b.cause == nil && !errors.Is(err, io.EOF)
+	if late {
+		b.cause = b.overdue(time.Now(), &wait)
+		late = b.cause != nil
+	}
+	cause := b.cause
+	b.mu.Unlock()
+	if late {
+		b.cancel()
+	}
+	// The end of the body stays the end even when a timer fired as it arrived.
+	if cause == nil || errors.Is(err, io.EOF) {
+		return n, err
+	}
+	// A decoder can accept a complete value before checking the read error.
+	// Never expose a late chunk to it.
+	if err == nil {
+		return 0, cause
+	}
+	return 0, fmt.Errorf("%w: %w", cause, err)
+}
+
 func (b *stallBody) Close() error {
-	b.timer.Stop()
 	b.deadline.Stop()
 	return b.ReadCloser.Close()
 }

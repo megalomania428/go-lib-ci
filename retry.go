@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"time"
 )
@@ -35,23 +37,28 @@ func applyRetryDefaults(opts *RetryOptions) {
 	}
 }
 
-// backoffDelay returns the sleep duration for the given attempt (0-indexed).
-// The schedule rises by BackoffStep every BackoffStepAttempts attempts up to
-// BackoffCap, then resets to BackoffInitial — giving short bursts at each
-// level before backing off further. It mirrors the algorithm from the
-// ai-review retry-backoff patch.
+// backoffDelay expects positive values from applyBackoffDefaults. From attempt zero,
+// the delay grows in blocks from BackoffInitial to BackoffCap, stays there for one
+// extra block, then starts over.
 func backoffDelay(attempt int, opts *RetryOptions) time.Duration {
-	step := opts.BackoffStep
-	block := opts.BackoffStepAttempts
-	// capBlocks is the number of rising blocks needed to reach the cap; the
-	// full cycle adds one extra block of cap-level attempts before resetting.
-	capBlocks := int(opts.BackoffCap / step)
-	cycle := (capBlocks + 1) * block
-	delay := time.Duration((attempt%cycle)/block)*step + opts.BackoffInitial
-	if delay > opts.BackoffCap {
-		delay = opts.BackoffCap
+	initial, step, ceiling := opts.BackoffInitial, opts.BackoffStep, opts.BackoffCap
+	block := uint64(opts.BackoffStepAttempts)
+	// Even a partial step above the initial delay takes a whole block.
+	var rising uint64
+	if ceiling > initial {
+		rising = (uint64(ceiling-initial) + uint64(step) - 1) / uint64(step)
 	}
-	return delay
+	// A cycle too long for uint64 never wraps within any real number of attempts.
+	cycle := uint64(math.MaxUint64)
+	if hi, lo := bits.Mul64(rising+2, block); hi == 0 {
+		cycle = lo
+	}
+	n := uint64(attempt) % cycle / block
+	if n >= rising {
+		return ceiling
+	}
+	// Below the rising count the delay stays under the cap, so it cannot overflow.
+	return initial + time.Duration(n)*step
 }
 
 // stopRetry allows new APIs to short-circuit Retry without changing its public API.
@@ -68,42 +75,55 @@ type retryPause struct {
 // without sleeping.
 var retryWait = waitRetry
 
-// Retry runs fn, retrying on error with the block-wise backoff schedule
-// (see backoffDelay) until it succeeds, ctx is done, or the cumulative wait
-// would exceed MaxRetriesTime. The wait includes server-requested pauses on top
-// of the backoff, while the "sleep" and "elapsed" log values count backoff only.
+// Retry checks ctx before each attempt. In the retry log, sleep (next wait) and
+// elapsed (prior waits) include server pauses added to backoff.
+//
+// Even if ctx is canceled, success returns nil. A failure marked as permanent or
+// a wait beyond the remaining MaxRetriesTime returns the original error.
+//
+// Otherwise Retry checks ctx before dropping idle connections and again before logging.
+// On cancellation it returns ctx.Err(), wrapping it with the last independent failure
+// if one exists.
 func Retry(
 	ctx context.Context, opts RetryOptions, fn func(context.Context) error,
 ) error {
 	applyRetryDefaults(&opts)
-	// waited is charged against MaxRetriesTime and includes server pauses,
-	// while the log line reports only the backoff sleeps summed in slept.
-	var waited, slept time.Duration
+	// waited is charged against MaxRetriesTime and includes server pauses; last
+	// is the failure of the previous attempt.
+	var waited time.Duration
+	var last error
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return retryCanceled(err, nil, last)
 		}
-		lastErr := fn(ctx)
-		if lastErr == nil {
+		err := fn(ctx)
+		if err == nil {
 			return nil
 		}
+		// A later cancellation cannot have caused this attempt to fail, even if
+		// its own timeout matches the parent deadline via errors.Is.
+		interrupted := ctx.Err()
 		var stop *stopRetry
-		if errors.As(lastErr, &stop) {
+		if errors.As(err, &stop) {
 			return stop.error
 		}
 		var pause time.Duration
 		var requested *retryPause
-		if errors.As(lastErr, &requested) {
-			lastErr, pause = requested.error, max(requested.delay, 0)
+		if errors.As(err, &requested) {
+			err, pause = requested.error, max(requested.delay, 0)
 		}
 		delay := backoffDelay(attempt, &opts)
-		// A non-positive budget disables retries; otherwise stop once the
-		// next sleep would push the cumulative wait past the budget. The
-		// remainders are compared instead of the sum, which a huge server
-		// pause would overflow into a negative wait.
+		// Adding a large server pause to the backoff could overflow into a negative wait.
 		left := opts.MaxRetriesTime - waited
 		if opts.MaxRetriesTime <= 0 || delay > left || pause > left-delay {
-			return lastErr
+			return err
+		}
+		if interrupted != nil {
+			return retryCanceled(interrupted, err, last)
+		}
+		last = err
+		if cause := ctx.Err(); cause != nil {
+			return retryCanceled(cause, nil, last)
 		}
 		// Drop pooled idle connections so the next attempt re-dials instead
 		// of reusing a connection left dead by a request that hung awaiting
@@ -111,16 +131,31 @@ func Retry(
 		if opts.IdleCloser != nil {
 			opts.IdleCloser.CloseIdleConnections()
 		}
+		// A context canceled meanwhile means no retry: no log line and no wait.
+		if cause := ctx.Err(); cause != nil {
+			return retryCanceled(cause, nil, last)
+		}
 		logLine(opts.Stderr, fmt.Sprintf(
 			"==> %s failed: %v, sleep %s, elapsed %s of %s\n",
-			opts.Name, lastErr, delay, slept, opts.MaxRetriesTime,
+			opts.Name, err, delay+pause, waited, opts.MaxRetriesTime,
 		))
-		if err := retryWait(ctx, delay+pause); err != nil {
-			return err
+		if cause := retryWait(ctx, delay+pause); cause != nil {
+			return retryCanceled(cause, nil, last)
 		}
 		waited += delay + pause
-		slept += delay
 	}
+}
+
+// retryCanceled keeps the previous failure if cancellation itself broke the attempt.
+// Wrapping both errors lets errors.Is and errors.As find either.
+func retryCanceled(cause, err, last error) error {
+	if err != nil && !errors.Is(err, cause) {
+		last = err
+	}
+	if last == nil {
+		return cause
+	}
+	return fmt.Errorf("%w (last error: %w)", cause, last)
 }
 
 // waitRetry sleeps for delay and returns ctx.Err() as soon as ctx is done.
@@ -129,10 +164,10 @@ func waitRetry(ctx context.Context, delay time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
 	case <-timer.C:
-		return nil
 	}
+	// select picks at random when both are ready; the cancellation wins.
+	return ctx.Err()
 }
 
 // retry adapts the download-specific DownloadOptions to the exported Retry

@@ -1,11 +1,12 @@
 // Package ci is documented in doc.go.
 package ci
 
-// cspell:ignore apihttp
+// cspell:ignore apihttp synctest
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -222,94 +224,246 @@ func Test_newStallBody(t *testing.T) {
 	t.Cleanup(func() {
 		responseStallTimeout, responseReadTimeout = originalStall, originalRead
 	})
-	type args struct {
-		body         io.ReadCloser
-		stall, limit time.Duration
+	responseStallTimeout, responseReadTimeout = time.Hour, time.Millisecond
+	body := io.NopCloser(strings.NewReader("data"))
+	canceled := make(chan struct{})
+	got := newStallBody(body, func() { close(canceled) })
+	defer func() { _ = got.Close() }()
+	select {
+	case <-canceled:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the read limit did not cancel the request")
 	}
+	if got.ReadCloser != body || got.timeout != time.Hour || got.limit != time.Millisecond {
+		t.Errorf("newStallBody() timeout %v, limit %v", got.timeout, got.limit)
+	}
+	// The limit has passed, so the data that is ready does not come through.
+	if n, err := got.Read(make([]byte, 8)); n != 0 || err == nil ||
+		err.Error() != "response read exceeded 1ms" {
+		t.Errorf("stallBody.Read() = %d, %v, want the read limit", n, err)
+	}
+}
+
+// readerFunc lets a test act in the middle of a read.
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func Test_stallBody_Read(t *testing.T) {
 	tests := []struct {
-		name                 string
-		args                 args
-		wantStalled, expired bool
+		name string
+		// fire is "" for a quiet read, "silence" or "limit" for the timer that fires
+		// while the inner read runs, "late-silence" or "late-limit" for a deadline
+		// that passes during the read while its timer has not run yet.
+		fire    string
+		timeout time.Duration
+		n       int
+		err     error
+		late    bool
+		want    int
+		wantErr string
+		reads   int
+		cancels int
 	}{
-		{name: "cancels silent body", args: args{io.NopCloser(strings.NewReader("")),
-			time.Millisecond, time.Hour}, wantStalled: true},
-		{name: "cancels slow body", args: args{io.NopCloser(strings.NewReader("")),
-			time.Hour, time.Millisecond}, expired: true},
+		{name: "data", n: 4, want: 4, reads: 1},
+		{name: "end of body", err: io.EOF, wantErr: "EOF", reads: 1},
+		{name: "silence that fires as data arrives wins", fire: "silence", n: 4,
+			wantErr: "response stalled for 1s", reads: 1, cancels: 1},
+		{name: "the limit that fires during a failed read wraps the failure",
+			fire: "limit", timeout: 2 * time.Hour, err: errReadFailure,
+			wantErr: "response read exceeded 1m0s: read failure", reads: 1, cancels: 1},
+		{name: "the end of the body stays the end after a timer fired", fire: "silence",
+			err: io.EOF, wantErr: "EOF", reads: 1, cancels: 1},
+		{name: "the limit passed before the read stops data that is ready", late: true,
+			wantErr: "response read exceeded 1m0s", cancels: 1},
+		{name: "a limit that passes during the read stops the data before its timer",
+			fire: "late-limit", n: 4, wantErr: "response read exceeded 1m0s",
+			reads: 1, cancels: 1},
+		{name: "silence that passes during the read stops the data before its timer",
+			fire: "late-silence", n: 4, wantErr: "response stalled for 1s",
+			reads: 1, cancels: 1},
+		{name: "a failed late read cannot deliver data", fire: "late-silence", n: 4,
+			err: errReadFailure, wantErr: "response stalled for 1s: read failure",
+			reads: 1, cancels: 1},
+		{name: "final data with EOF survives a timer", fire: "silence", n: 4,
+			err: io.EOF, want: 4, wantErr: "EOF", reads: 1, cancels: 1},
+		{name: "final data with EOF survives a delayed timer", fire: "late-limit", n: 4,
+			err: io.EOF, want: 4, wantErr: "EOF", reads: 1},
+		{name: "the end of the body is not late when a deadline passed in its read",
+			fire: "late-limit", err: io.EOF, wantErr: "EOF", reads: 1},
+	}
+	for _, tt := range tests {
+		// Freeze time while the reader simulates delayed timer callbacks.
+		check := func(t *testing.T) {
+			reads, cancels := 0, 0
+			b := &stallBody{timeout: time.Second, limit: time.Minute,
+				end: time.Now().Add(time.Hour), cancel: func() { cancels++ }}
+			if tt.timeout != 0 {
+				b.timeout = tt.timeout
+			}
+			if tt.late {
+				b.end = time.Now().Add(-time.Second)
+			}
+			b.ReadCloser = io.NopCloser(readerFunc(func([]byte) (int, error) {
+				reads++
+				switch tt.fire {
+				case "silence":
+					b.trip(b.wait)
+				case "limit":
+					b.trip(nil)
+				case "late-silence":
+					*b.wait = time.Now().Add(-time.Second)
+				case "late-limit":
+					b.end = time.Now().Add(-time.Second)
+				}
+				return tt.n, tt.err
+			}))
+			got, err := b.Read(make([]byte, 8))
+			gotErr := ""
+			if err != nil {
+				gotErr = err.Error()
+			}
+			if got != tt.want || gotErr != tt.wantErr || reads != tt.reads ||
+				cancels != tt.cancels {
+				t.Errorf("stallBody.Read() = %d, %q, reads %d, cancels %d, "+
+					"want %d, %q, %d, %d", got, gotErr, reads, cancels, tt.want, tt.wantErr,
+					tt.reads, tt.cancels)
+			}
+		}
+		t.Run(tt.name, func(t *testing.T) { synctest.Test(t, check) })
+	}
+}
+
+func Test_stallBody_Decode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		b := &stallBody{timeout: time.Second, limit: time.Minute,
+			end: time.Now().Add(time.Minute), cancel: cancel}
+		b.ReadCloser = io.NopCloser(readerFunc(func(p []byte) (int, error) {
+			time.Sleep(time.Second)
+			synctest.Wait()
+			return copy(p, `{"id":42}`), nil
+		}))
+		var value map[string]int
+		err := json.NewDecoder(b).Decode(&value)
+		if err == nil || err.Error() != "response stalled for 1s" || value != nil ||
+			ctx.Err() != context.Canceled {
+			t.Errorf("Decode() = %v, %v, context %v, want a stall", value, err, ctx.Err())
+		}
+	})
+}
+
+func Test_stallBody_trip(t *testing.T) {
+	const stalled, exceeded = "response stalled for 1s", "response read exceeded 1m0s"
+	end := time.Now().Add(time.Hour)
+	before, after, tie := end.Add(-time.Second), end.Add(time.Second), end
+	tests := []struct {
+		name string
+		// wait is the silence deadline of the read in progress; fire is "limit",
+		// "silence" for the timer of that read or "stale" for one of an ended read.
+		wait    *time.Time
+		fire    string
+		cause   error
+		want    string
+		cancels int
+	}{
+		{name: "the limit between reads", fire: "limit", want: exceeded, cancels: 1},
+		{name: "silence before the limit", wait: &before, fire: "silence", want: stalled,
+			cancels: 1},
+		{name: "the limit while the silence of the read is overdue", wait: &before,
+			fire: "limit", want: stalled, cancels: 1},
+		{name: "the limit before the silence of the read", wait: &after, fire: "limit",
+			want: exceeded, cancels: 1},
+		{name: "a late silence timer after the limit", wait: &after, fire: "silence",
+			want: exceeded, cancels: 1},
+		{name: "a tie goes to the limit", wait: &tie, fire: "silence", want: exceeded,
+			cancels: 1},
+		{name: "a stale silence timer is ignored", wait: &before, fire: "stale"},
+		{name: "the first cause stays", wait: &before, fire: "silence",
+			cause: errors.New("first cause"), want: "first cause", cancels: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			responseStallTimeout, responseReadTimeout = tt.args.stall, tt.args.limit
-			canceled := make(chan struct{})
-			got := newStallBody(tt.args.body, func() { close(canceled) })
-			defer func() { _ = got.Close() }()
-			select {
-			case <-canceled:
-			case <-time.After(5 * time.Second):
-				t.Fatal("body was not canceled")
+			cancels := 0
+			b := &stallBody{ReadCloser: io.NopCloser(strings.NewReader("data")),
+				timeout: time.Second, limit: time.Minute, cancel: func() { cancels++ },
+				end: end, wait: tt.wait, cause: tt.cause}
+			switch tt.fire {
+			case "limit":
+				b.trip(nil)
+			case "silence":
+				b.trip(b.wait)
+			default:
+				stale := *tt.wait
+				b.trip(&stale)
 			}
-			if got.ReadCloser != tt.args.body || got.timeout != tt.args.stall ||
-				got.limit != tt.args.limit || got.stalled.Load() != tt.wantStalled ||
-				got.expired.Load() != tt.expired {
-				t.Errorf("newStallBody() timeout %v, limit %v, stalled %t, expired %t",
-					got.timeout, got.limit, got.stalled.Load(), got.expired.Load())
+			got := ""
+			if b.cause != nil {
+				got = b.cause.Error()
+			}
+			if got != tt.want || cancels != tt.cancels {
+				t.Fatalf("stallBody.trip() cause %q, cancels %d, want %q, %d", got, cancels,
+					tt.want, tt.cancels)
+			}
+			if tt.want == "" {
+				return
+			}
+			// Every later read gives the same cause without reading.
+			b.wait = nil
+			if n, err := b.Read(make([]byte, 8)); n != 0 || err == nil ||
+				err.Error() != tt.want {
+				t.Errorf("stallBody.Read() after trip = %d, %v, want %q", n, err, tt.want)
 			}
 		})
 	}
 }
-func Test_stallBody_Read(t *testing.T) {
-	type fields struct {
-		ReadCloser io.ReadCloser
-		timeout    time.Duration
-		stalled    bool
-		expired    bool
-	}
-	type args struct {
-		p []byte
-	}
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		want    int
-		wantErr string
-	}{
-		{name: "data", fields: fields{ReadCloser: io.NopCloser(strings.NewReader("data")),
-			timeout: time.Hour}, args: args{make([]byte, 8)}, want: 4},
-		{name: "end of body", fields: fields{ReadCloser: io.NopCloser(strings.NewReader("")),
-			timeout: time.Hour}, args: args{make([]byte, 8)}, wantErr: "EOF"},
-		{name: "stalled", fields: fields{ReadCloser: io.NopCloser(errorReader{}),
-			timeout: time.Second, stalled: true}, args: args{make([]byte, 8)},
-			wantErr: "response stalled for 1s: read failure"},
-		{name: "expired", fields: fields{ReadCloser: io.NopCloser(errorReader{}),
-			timeout: time.Second, expired: true}, args: args{make([]byte, 8)},
-			wantErr: "response read exceeded 1s: read failure"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			b := &stallBody{
-				ReadCloser: tt.fields.ReadCloser,
-				timeout:    tt.fields.timeout,
-				limit:      tt.fields.timeout,
-				timer:      time.NewTimer(tt.fields.timeout),
+
+func Test_stallBody_silence(t *testing.T) {
+	originalStall, originalRead := responseStallTimeout, responseReadTimeout
+	t.Cleanup(func() {
+		responseStallTimeout, responseReadTimeout = originalStall, originalRead
+	})
+	t.Run("a silent read fails", func(t *testing.T) {
+		responseStallTimeout, responseReadTimeout = 100*time.Millisecond, time.Hour
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		b := newStallBody(io.NopCloser(readerFunc(func([]byte) (int, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		})), cancel)
+		defer func() { _ = b.Close() }()
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.Read(make([]byte, 8))
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || err.Error() != "response stalled for 100ms: context canceled" {
+				t.Errorf("stallBody.Read() error = %v, want the stall", err)
 			}
-			defer b.timer.Stop()
-			b.stalled.Store(tt.fields.stalled)
-			b.expired.Store(tt.fields.expired)
-			got, err := b.Read(tt.args.p)
-			if tt.wantErr != "" {
-				if err == nil || err.Error() != tt.wantErr {
-					t.Fatalf("stallBody.Read() error = %v, wantErr %q", err, tt.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("stallBody.Read() error = %v", err)
-			}
-			if got != tt.want {
-				t.Errorf("stallBody.Read() = %v, want %v", got, tt.want)
-			}
-		})
+		case <-time.After(30 * time.Second):
+			t.Fatal("the silence timer did not stop the read")
+		}
+	})
+	check := func(t *testing.T) {
+		responseStallTimeout, responseReadTimeout = 100*time.Millisecond, time.Hour
+		var canceled atomic.Bool
+		b := newStallBody(io.NopCloser(strings.NewReader("data")),
+			func() { canceled.Store(true) })
+		defer func() { _ = b.Close() }()
+		// The consumer is busy for longer than the stall timeout before it reads.
+		time.Sleep(300 * time.Millisecond)
+		data, err := io.ReadAll(b)
+		if string(data) != "data" || err != nil || canceled.Load() {
+			t.Errorf("io.ReadAll() = %q, %v, canceled %t, want the body uncanceled", data,
+				err, canceled.Load())
+		}
 	}
+	t.Run("a slow consumer is not a silent body", func(t *testing.T) {
+		synctest.Test(t, check)
+	})
 }
 
 type failingCloser struct{ io.Reader }
@@ -333,13 +487,12 @@ func Test_stallBody_Close(t *testing.T) {
 			b := &stallBody{
 				ReadCloser: tt.fields.ReadCloser,
 				timeout:    time.Hour,
-				timer:      time.NewTimer(time.Hour),
 				deadline:   time.NewTimer(time.Hour),
 			}
 			if err := b.Close(); (err != nil) != tt.wantErr {
 				t.Errorf("stallBody.Close() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if b.timer.Stop() || b.deadline.Stop() {
+			if b.deadline.Stop() {
 				t.Error("stallBody.Close() left a timer running")
 			}
 		})
