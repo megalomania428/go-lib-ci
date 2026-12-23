@@ -72,7 +72,7 @@ func (e *GitHubAPIError) Error() string {
 	return fmt.Sprintf("GitHub API %d: %s", e.StatusCode, e.Message)
 }
 
-// GitHubClient publishes releases using net/http.
+// GitHubClient publishes and downloads releases using net/http.
 type GitHubClient struct {
 	repo, token, api, upload string
 	http                     *http.Client
@@ -121,7 +121,7 @@ func WithGitHubBackoff(b BackoffOptions) GitHubOption {
 	return func(c *GitHubClient) { c.backoff = b }
 }
 
-// WithGitHubNoProgressBar disables upload progress.
+// WithGitHubNoProgressBar disables upload and FetchRelease download progress.
 func WithGitHubNoProgressBar(on bool) GitHubOption {
 	return func(c *GitHubClient) { c.noProgress = on }
 }
@@ -206,6 +206,14 @@ func releaseOptions(opts []ReleaseOption) *releaseConfig {
 }
 func (c *GitHubClient) endpoint(suffix string) string {
 	return c.api + "/repos/" + c.repo + "/releases" + suffix
+}
+
+func (c *GitHubClient) setHeaders(req *http.Request, accept string) {
+	req.Header.Set("Accept", accept)
+	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 }
 
 // CheckRepository confirms that the repository exists and is readable with the client
@@ -493,7 +501,7 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 			if err != nil {
 				return &stopRetry{fmt.Errorf("create GitHub request: %w", err)}
 			}
-			setGitHubHeaders(req, githubAcceptV3, c.token)
+			c.setHeaders(req, githubAcceptV3)
 			req.Header.Set("Content-Type", "application/json")
 			if file != "" {
 				f, openErr := os.Open(file)

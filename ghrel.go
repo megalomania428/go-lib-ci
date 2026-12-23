@@ -3,11 +3,11 @@ package ci
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,27 +87,75 @@ type ghRelease struct {
 	Assets  []ghAsset `json:"assets"`
 }
 
-// downloadOptions builds the transport-agnostic DownloadOptions carried by the
-// generic downloader from the GitHub-specific FetchOptions.
-func (opts *FetchOptions) downloadOptions(wantDigest string) DownloadOptions {
-	token := opts.Token
-	return DownloadOptions{
-		Name:       opts.AssetName,
-		FileMode:   opts.FileMode,
-		WantDigest: wantDigest,
-		SetHeaders: func(req *http.Request) {
-			setGitHubHeaders(req, "application/octet-stream", token)
-		},
-		ConnectTimeout: opts.ConnectTimeout,
-		StallTimeout:   opts.StallTimeout,
-		StallLimit:     opts.StallLimit,
-		BackoffOptions: opts.BackoffOptions,
-		HTTPClient:     opts.HTTPClient,
-		NoProgressBar:  opts.NoProgressBar,
-		CIMode:         opts.CIMode,
-		Stdout:         opts.Stdout,
-		Stderr:         opts.Stderr,
-	}
+// FetchReleaseOption configures (*GitHubClient).FetchRelease.
+type FetchReleaseOption func(*fetchReleaseConfig)
+
+type fetchReleaseConfig struct {
+	tag, asset, destDir  string
+	mode                 os.FileMode
+	skipVerify, fallback bool
+	stallTimeout         time.Duration
+	stallLimit           int64
+	ciMode               *bool
+	stdout               io.Writer
+}
+
+// WithFetchTag selects the release by tag. Empty means the latest release.
+func WithFetchTag(tag string) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.tag = tag }
+}
+
+// WithFetchAsset sets the required exact asset file name to download.
+func WithFetchAsset(name string) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.asset = name }
+}
+
+// WithFetchDestDir sets the target directory. The final path is dir/asset. When
+// empty, the current working directory is used.
+func WithFetchDestDir(dir string) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.destDir = dir }
+}
+
+// WithFetchFileMode sets the mode applied to the downloaded file. Defaults to 0o755.
+func WithFetchFileMode(mode os.FileMode) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.mode = mode }
+}
+
+// WithFetchSkipVerify skips reusing a local file whose sha256 matches the API
+// digest. The download itself is still verified against that digest.
+func WithFetchSkipVerify(on bool) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.skipVerify = on }
+}
+
+// WithFetchFallback returns the existing file at the destination when the release
+// lookup or the download fails.
+func WithFetchFallback(on bool) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.fallback = on }
+}
+
+// WithFetchStallTimeout sets the asset download watchdog window. Zero keeps the
+// default of 30 seconds and a negative value disables it.
+//
+// The release lookup keeps the client response watchdog.
+func WithFetchStallTimeout(d time.Duration) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.stallTimeout = d }
+}
+
+// WithFetchStallLimit sets the minimum bytes per stall window. Zero keeps the
+// default of 1 byte.
+func WithFetchStallLimit(n int64) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.stallLimit = n }
+}
+
+// WithFetchCIMode forces (true) or suppresses (false) the curl-like non-TTY
+// progress renderer instead of picking it from the terminal.
+func WithFetchCIMode(on bool) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.ciMode = &on }
+}
+
+// WithFetchStdout sets the informational output. Defaults to os.Stdout.
+func WithFetchStdout(w io.Writer) FetchReleaseOption {
+	return func(c *fetchReleaseConfig) { c.stdout = w }
 }
 
 // FetchGitHubRelease downloads a single named asset from a GitHub release.
@@ -115,44 +163,97 @@ func (opts *FetchOptions) downloadOptions(wantDigest string) DownloadOptions {
 // and sha256 verification (when the API exposes it) are applied automatically.
 // The AssetName must match exactly; no substitutions are performed. An HTTP
 // error status gives an error that quotes up to 8192 bytes of the response body.
+//
+// It wraps (*GitHubClient).FetchRelease. NewGitHubClient validates Repo, an empty
+// Token reads public releases anonymously and a nil HTTPClient is built from
+// ConnectTimeout.
+//
+// The release lookup follows the client: 5xx and 408 answers are retried, while
+// other 4xx answers and a missing asset fail at once. The tag is escaped as one
+// path segment.
+//
+// Answers 429 and rate-limited 403 are retried after Retry-After or the limit
+// reset on top of the backoff.
+//
+// The lookup response body keeps the client watchdog whatever StallTimeout is.
 func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) {
-	if opts.Repo == "" {
-		return "", errors.New(`repo required ("owner/name")`)
+	// applyDownloadDefaults builds the default *http.Client from ConnectTimeout,
+	// so the lookup and the asset download share it.
+	dl := DownloadOptions{ConnectTimeout: opts.ConnectTimeout,
+		HTTPClient: opts.HTTPClient}
+	applyDownloadDefaults(&dl)
+	clientOpts := []GitHubOption{
+		WithGitHubRepo(opts.Repo),
+		WithGitHubToken(opts.Token),
+		// An empty Token reads public releases.
+		WithGitHubAnonymous(true),
+		WithGitHubHTTPClient(dl.HTTPClient),
+		WithGitHubBackoff(opts.BackoffOptions),
+		WithGitHubNoProgressBar(opts.NoProgressBar),
+		WithGitHubStderr(opts.Stderr),
 	}
-	if !strings.Contains(opts.Repo, "/") {
-		return "", fmt.Errorf(`repo must be "owner/name", got %q`, opts.Repo)
+	// WithGitHubAPIBaseURL("") would clear the default endpoint.
+	if opts.APIBaseURL != "" {
+		clientOpts = append(clientOpts, WithGitHubAPIBaseURL(opts.APIBaseURL))
 	}
-	if opts.AssetName == "" {
-		return "", errors.New("AssetName required")
+	c, err := NewGitHubClient(clientOpts...)
+	if err != nil {
+		return "", err
 	}
-	// Delegate the defaults shared with DownloadOptions to
-	// applyDownloadDefaults instead of duplicating the same nine
-	// zero-value checks here.
+	fetchOpts := []FetchReleaseOption{
+		WithFetchTag(opts.Tag),
+		WithFetchAsset(opts.AssetName),
+		WithFetchDestDir(opts.DestDir),
+		WithFetchFileMode(opts.FileMode),
+		WithFetchSkipVerify(opts.SkipVerify),
+		WithFetchFallback(opts.FallbackToExisting),
+		WithFetchStallTimeout(opts.StallTimeout),
+		WithFetchStallLimit(opts.StallLimit),
+		WithFetchStdout(opts.Stdout),
+	}
+	if opts.CIMode != nil {
+		fetchOpts = append(fetchOpts, WithFetchCIMode(*opts.CIMode))
+	}
+	return c.FetchRelease(ctx, fetchOpts...)
+}
+
+// FetchRelease downloads the named asset of the release selected by WithFetchTag,
+// or of the latest release, into the destination directory and returns the path.
+//
+// The lookup goes through the client request with its response watchdog: 5xx and
+// 408 answers are retried, 429 and rate-limited 403 wait for the server, other 4xx
+// answers and a missing asset fail at once.
+//
+// The asset is downloaded like FetchURL, with resumable retries, the low-speed
+// watchdog and sha256 verification when the API exposes a digest.
+//
+// The client token, backoff, progress setting and stderr serve both steps.
+func (c *GitHubClient) FetchRelease(ctx context.Context,
+	opts ...FetchReleaseOption) (string, error) {
+	f := &fetchReleaseConfig{}
+	for _, opt := range opts {
+		opt(f)
+	}
+	if f.asset == "" {
+		return "", fmt.Errorf("FetchRelease: asset: %w", ErrMissingOption)
+	}
 	dl := DownloadOptions{
-		FileMode:       opts.FileMode,
-		ConnectTimeout: opts.ConnectTimeout,
-		StallTimeout:   opts.StallTimeout,
-		StallLimit:     opts.StallLimit,
-		BackoffOptions: opts.BackoffOptions,
-		HTTPClient:     opts.HTTPClient,
-		Stdout:         opts.Stdout,
-		Stderr:         opts.Stderr,
+		Name:     f.asset,
+		FileMode: f.mode,
+		SetHeaders: func(req *http.Request) {
+			c.setHeaders(req, "application/octet-stream")
+		},
+		StallTimeout:   f.stallTimeout,
+		StallLimit:     f.stallLimit,
+		BackoffOptions: c.backoff,
+		HTTPClient:     c.http,
+		NoProgressBar:  c.noProgress,
+		CIMode:         f.ciMode,
+		Stdout:         f.stdout,
+		Stderr:         c.stderr,
 	}
 	applyDownloadDefaults(&dl)
-	opts.FileMode = dl.FileMode
-	opts.ConnectTimeout = dl.ConnectTimeout
-	opts.StallTimeout = dl.StallTimeout
-	opts.StallLimit = dl.StallLimit
-	opts.BackoffOptions = dl.BackoffOptions
-	opts.HTTPClient = dl.HTTPClient
-	opts.Stdout = dl.Stdout
-	opts.Stderr = dl.Stderr
-	if opts.APIBaseURL == "" {
-		opts.APIBaseURL = defaultAPIBaseURL
-	} else {
-		opts.APIBaseURL = strings.TrimRight(opts.APIBaseURL, "/")
-	}
-	destDir := opts.DestDir
+	destDir := f.destDir
 	if destDir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -163,27 +264,26 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return "", fmt.Errorf("mkdir %s: %w", destDir, err)
 	}
-	dest := filepath.Join(destDir, opts.AssetName)
-	verify := !opts.SkipVerify
-	asset, err := fetchAssetWithRetry(ctx, &opts)
+	dest := filepath.Join(destDir, f.asset)
+	asset, err := c.releaseAsset(ctx, f.tag, f.asset)
 	if err != nil {
-		if opts.FallbackToExisting && fileExists(dest) {
+		if f.fallback && fileExists(dest) {
 			fmt.Fprintf(
-				opts.Stderr, "==> %s: API unavailable, using existing binary\n",
-				opts.AssetName,
+				dl.Stderr, "==> %s: API unavailable, using existing binary\n",
+				f.asset,
 			)
 			return dest, nil
 		}
 		return "", err
 	}
 	remoteDigest := parseDigest(asset.Digest)
-	if verify && remoteDigest != "" {
+	if !f.skipVerify && remoteDigest != "" {
 		if fileExists(dest) {
 			local, err := sha256File(dest)
 			if err == nil && local == remoteDigest {
 				fmt.Fprintf(
-					opts.Stdout, "==> %s: up to date, skipping download\n",
-					opts.AssetName,
+					dl.Stdout, "==> %s: up to date, skipping download\n",
+					f.asset,
 				)
 				return dest, nil
 			}
@@ -192,12 +292,12 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 	if asset.URL == "" {
 		return "", errors.New("empty asset URL in release payload")
 	}
-	dlOpts := opts.downloadOptions(remoteDigest)
-	if err := downloadWithRetry(ctx, &dlOpts, asset.URL, dest); err != nil {
-		if opts.FallbackToExisting && fileExists(dest) {
+	dl.WantDigest = remoteDigest
+	if err := downloadWithRetry(ctx, &dl, asset.URL, dest); err != nil {
+		if f.fallback && fileExists(dest) {
 			fmt.Fprintf(
-				opts.Stderr, "==> %s: download failed, using existing binary\n",
-				opts.AssetName,
+				dl.Stderr, "==> %s: download failed, using existing binary\n",
+				f.asset,
 			)
 			return dest, nil
 		}
@@ -206,75 +306,27 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 	return dest, nil
 }
 
-func fetchAssetWithRetry(ctx context.Context, opts *FetchOptions) (*ghAsset, error) {
-	var asset *ghAsset
-	retryOpts := RetryOptions{
-		Name:           opts.AssetName + ": API",
-		BackoffOptions: opts.BackoffOptions,
-		Stderr:         opts.Stderr,
-		IdleCloser:     transportIdleCloser(opts.HTTPClient),
-	}
-	err := Retry(ctx, retryOpts, func(ctx context.Context) error {
-		a, err := fetchAsset(ctx, opts)
-		if err != nil {
-			return err
-		}
-		asset = a
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("fetch release metadata: %w", err)
-	}
-	return asset, nil
-}
-
-func setGitHubHeaders(req *http.Request, accept, token string) {
-	req.Header.Set("Accept", accept)
-	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-}
-
-func fetchAsset(ctx context.Context, opts *FetchOptions) (*ghAsset, error) {
-	var url string
-	if opts.Tag == "" {
-		url = fmt.Sprintf(
-			"%s/repos/%s/releases/latest", opts.APIBaseURL, opts.Repo,
-		)
-	} else {
-		url = fmt.Sprintf(
-			"%s/repos/%s/releases/tags/%s", opts.APIBaseURL, opts.Repo, opts.Tag,
-		)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	setGitHubHeaders(req, githubAcceptV3, opts.Token)
-	resp, err := opts.HTTPClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := errorBody(resp.Body)
-		return nil, fmt.Errorf(
-			"GET %s: %s: %s", url, resp.Status, body,
-		)
+// releaseAsset finds the named asset of the tagged release, or of the latest one
+// when tag is empty. Errors start with "fetch release metadata", which callers of
+// FetchGitHubRelease match.
+func (c *GitHubClient) releaseAsset(ctx context.Context, tag, name string) (*ghAsset,
+	error) {
+	u := c.endpoint("/latest")
+	if tag != "" {
+		u = c.endpoint("/tags/" + url.PathEscape(tag))
 	}
 	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("decode release payload: %w", err)
+	if _, err := c.request(ctx, http.MethodGet, u, nil, &rel, "", 0); err != nil {
+		return nil, fmt.Errorf("fetch release metadata: %w", err)
 	}
 	for i := range rel.Assets {
-		if rel.Assets[i].Name == opts.AssetName {
+		if rel.Assets[i].Name == name {
 			return &rel.Assets[i], nil
 		}
 	}
 	return nil, fmt.Errorf(
-		"asset %q not found in release %s of %s",
-		opts.AssetName, tagLabel(opts.Tag), opts.Repo,
+		"fetch release metadata: asset %q not found in release %s of %s",
+		name, tagLabel(tag), c.repo,
 	)
 }
 

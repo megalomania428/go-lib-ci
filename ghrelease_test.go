@@ -6,6 +6,8 @@ package ci
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1485,6 +1487,243 @@ func TestGitHubClient_CheckRepository(t *testing.T) {
 				!strings.Contains(err.Error(), "owner/repo") {
 				t.Errorf("CheckRepository() error = %v, want API %d naming the repository",
 					err, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestGitHubClient_setHeaders(t *testing.T) {
+	type args struct {
+		accept string
+		token  string
+	}
+	tests := []struct {
+		name        string
+		args        args
+		wantAuth    string
+		wantAccept  string
+		wantVersion string
+	}{
+		{
+			name:        "with token sets bearer auth",
+			args:        args{accept: githubAcceptV3, token: "abc"},
+			wantAuth:    "Bearer abc",
+			wantAccept:  githubAcceptV3,
+			wantVersion: githubAPIVersion,
+		},
+		{
+			name:        "without token omits auth header",
+			args:        args{accept: "application/octet-stream", token: ""},
+			wantAuth:    "",
+			wantAccept:  "application/octet-stream",
+			wantVersion: githubAPIVersion,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet,
+				"http://example", // DevSkim: ignore DS137138
+				nil)
+			(&GitHubClient{token: tt.args.token}).setHeaders(req, tt.args.accept)
+			if got := req.Header.Get("Authorization"); got != tt.wantAuth {
+				t.Errorf("Authorization = %q, want %q", got, tt.wantAuth)
+			}
+			if got := req.Header.Get("Accept"); got != tt.wantAccept {
+				t.Errorf("Accept = %q, want %q", got, tt.wantAccept)
+			}
+			if got := req.Header.Get("X-GitHub-Api-Version"); got != tt.wantVersion {
+				t.Errorf("X-GitHub-Api-Version = %q, want %q", got, tt.wantVersion)
+			}
+		})
+	}
+}
+
+// fetchClient returns a client for srv that does not retry.
+func fetchClient(t *testing.T, srv *httptest.Server, stderr io.Writer) *GitHubClient {
+	t.Helper()
+	c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+		WithGitHubAPIBaseURL(srv.URL), WithGitHubHTTPClient(srv.Client()),
+		WithGitHubBackoff(BackoffOptions{MaxRetriesTime: -1}),
+		WithGitHubNoProgressBar(true), WithGitHubStderr(stderr))
+	if err != nil {
+		t.Fatalf("NewGitHubClient: %v", err)
+	}
+	return c
+}
+
+func TestGitHubClient_FetchRelease(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte("method payload")
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	// serve answers lookups of path with a release holding a.bin and its digest.
+	serve := func(t *testing.T, path string) *httptest.Server {
+		srv, _ := lookupServer(t, payload, func(w http.ResponseWriter,
+			r *http.Request) {
+			if r.URL.Path != path {
+				t.Errorf("lookup path = %s, want %s", r.URL.Path, path)
+			}
+			writeRelease(w, r, "a.bin", digest)
+		})
+		return srv
+	}
+	t.Run("missing asset", func(t *testing.T) {
+		srv, lookups := lookupServer(t, payload, func(http.ResponseWriter,
+			*http.Request) {
+			t.Error("FetchRelease looked up a release without an asset")
+		})
+		_, err := fetchClient(t, srv, io.Discard).FetchRelease(ctx)
+		if !errors.Is(err, ErrMissingOption) ||
+			!strings.Contains(err.Error(), "FetchRelease: asset") || lookups.Load() != 0 {
+			t.Errorf("FetchRelease() error = %v, %d lookups, want missing asset",
+				err, lookups.Load())
+		}
+	})
+	t.Run("latest release with options", func(t *testing.T) {
+		srv := serve(t, "/repos/o/r/releases/latest")
+		dir := t.TempDir()
+		path, err := fetchClient(t, srv, io.Discard).FetchRelease(ctx,
+			WithFetchAsset("a.bin"), WithFetchDestDir(dir), WithFetchFileMode(0o600),
+			WithFetchCIMode(false), WithFetchStallTimeout(-1), WithFetchStallLimit(1))
+		if err != nil {
+			t.Fatalf("FetchRelease() error = %v", err)
+		}
+		info, err := os.Stat(path)
+		if path != filepath.Join(dir, "a.bin") || err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("FetchRelease() = %s, stat %v, want %s with mode 0600", path, err,
+				filepath.Join(dir, "a.bin"))
+		}
+	})
+	t.Run("tagged release", func(t *testing.T) {
+		srv := serve(t, "/repos/o/r/releases/tags/v2")
+		path, err := fetchClient(t, srv, io.Discard).FetchRelease(ctx,
+			WithFetchTag("v2"), WithFetchAsset("a.bin"), WithFetchDestDir(t.TempDir()))
+		if err != nil {
+			t.Fatalf("FetchRelease() error = %v", err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != string(payload) {
+			t.Errorf("downloaded %q, %v, want %q", got, err, payload)
+		}
+	})
+	for _, skip := range []bool{false, true} {
+		t.Run(fmt.Sprintf("matching local file, skip verify %v", skip),
+			func(t *testing.T) {
+				srv := serve(t, "/repos/o/r/releases/latest")
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "a.bin"), payload,
+					0o644); err != nil {
+					t.Fatalf("seed: %v", err)
+				}
+				var stdout bytes.Buffer
+				_, err := fetchClient(t, srv, io.Discard).FetchRelease(ctx,
+					WithFetchAsset("a.bin"), WithFetchDestDir(dir),
+					WithFetchSkipVerify(skip), WithFetchStdout(&stdout))
+				if err != nil {
+					t.Fatalf("FetchRelease() error = %v", err)
+				}
+				if got := strings.Contains(stdout.String(), "up to date"); got == skip {
+					t.Errorf("stdout = %q, want skip message only without skip verify",
+						stdout.String())
+				}
+			})
+	}
+	t.Run("lookup failure falls back", func(t *testing.T) {
+		srv, _ := lookupServer(t, payload, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		})
+		dir := t.TempDir()
+		existing := filepath.Join(dir, "a.bin")
+		if err := os.WriteFile(existing, []byte("cached"), 0o644); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		var stderr bytes.Buffer
+		path, err := fetchClient(t, srv, &stderr).FetchRelease(ctx,
+			WithFetchAsset("a.bin"), WithFetchDestDir(dir), WithFetchFallback(true))
+		if err != nil || path != existing ||
+			!strings.Contains(stderr.String(), "API unavailable, using existing binary") {
+			t.Errorf("FetchRelease() = %s, %v, stderr %q, want fallback to %s", path, err,
+				stderr.String(), existing)
+		}
+	})
+}
+
+func TestGitHubClient_releaseAsset(t *testing.T) {
+	release := func(tag string, assets ...map[string]any) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": tag,
+				"assets": assets})
+		}
+	}
+	asset := map[string]any{
+		"name":   "asset.bin",
+		"url":    "http://example/asset", // DevSkim: ignore DS137138
+		"digest": "sha256:abc",
+	}
+	plain := map[string]any{
+		"name": "asset.bin",
+		"url":  "http://example/asset", // DevSkim: ignore DS137138
+	}
+	other := map[string]any{
+		"name": "other.bin",
+		"url":  "http://example/asset", // DevSkim: ignore DS137138
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/latest/repos/o/r/releases/latest", release("v1", asset))
+	mux.Handle("/tagged/repos/o/r/releases/tags/v9", release("v9", other, plain))
+	mux.Handle("/missing/repos/o/r/releases/latest", release("v1", other))
+	mux.HandleFunc("/bad-json/repos/o/r/releases/latest",
+		func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("not-json"))
+		})
+	mux.HandleFunc("/not-found/", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "nope", http.StatusNotFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close() // closed server -> connection refused
+
+	tests := []struct {
+		name, api, tag string
+		want           *ghAsset
+		errSub         string
+	}{
+		{name: "latest release", api: srv.URL + "/latest", want: &ghAsset{
+			Name: "asset.bin", URL: "http://example/asset", // DevSkim: ignore DS137138
+			Digest: "sha256:abc"}},
+		{name: "tagged release without digest", api: srv.URL + "/tagged", tag: "v9",
+			want: &ghAsset{Name: "asset.bin",
+				URL: "http://example/asset"}}, // DevSkim: ignore DS137138
+		{name: "asset not in release", api: srv.URL + "/missing",
+			errSub: `fetch release metadata: asset "asset.bin" not found in ` +
+				`release latest of o/r`},
+		{name: "error status quotes body", api: srv.URL + "/not-found",
+			errSub: "fetch release metadata: GitHub API 404: nope"},
+		{name: "invalid json", api: srv.URL + "/bad-json",
+			errSub: "fetch release metadata: decode GitHub response"},
+		{name: "bad url", api: "ht!tp://invalid-url-with-spaces and stuff",
+			errSub: "fetch release metadata: create GitHub request"},
+		{name: "transport error", api: closed.URL,
+			errSub: "fetch release metadata: GitHub request"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+				WithGitHubAPIBaseURL(tt.api), WithGitHubHTTPClient(srv.Client()),
+				WithGitHubBackoff(BackoffOptions{MaxRetriesTime: -1}),
+				WithGitHubStderr(io.Discard))
+			if err != nil {
+				t.Fatalf("NewGitHubClient: %v", err)
+			}
+			got, err := c.releaseAsset(context.Background(), tt.tag, "asset.bin")
+			if tt.errSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.errSub) {
+					t.Errorf("releaseAsset() error = %v, want substring %q", err, tt.errSub)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("releaseAsset() = %+v, %v, want %+v", got, err, tt.want)
 			}
 		})
 	}

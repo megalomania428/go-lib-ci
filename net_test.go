@@ -530,8 +530,12 @@ func Test_errorBodyCallers(t *testing.T) {
 				StallTimeout: -1}, srv.URL, filepath.Join(t.TempDir(), "body.bin"))
 		}},
 		{name: "release lookup", call: func() error {
-			_, err := fetchAsset(context.Background(), &FetchOptions{Repo: "o/r",
-				AssetName: "asset.bin", APIBaseURL: srv.URL, HTTPClient: srv.Client()})
+			c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+				WithGitHubAPIBaseURL(srv.URL), WithGitHubHTTPClient(srv.Client()))
+			if err != nil {
+				return err
+			}
+			_, err = c.releaseAsset(context.Background(), "", "asset.bin")
 			return err
 		}},
 	}
