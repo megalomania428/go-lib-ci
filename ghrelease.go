@@ -107,7 +107,8 @@ func WithGitHubToken(token string) GitHubOption {
 }
 
 // WithGitHubAnonymous allows an empty token; requests then carry no Authorization
-// header, so only public repositories are readable.
+// header, so only public repositories are readable. Changing releases and assets
+// still needs a token and fails before any request without one.
 func WithGitHubAnonymous(on bool) GitHubOption {
 	return func(c *GitHubClient) { c.anonymous = on }
 }
@@ -327,9 +328,17 @@ func (c *GitHubClient) FindRelease(ctx context.Context,
 	return found, nil
 }
 
-// EnsureRelease creates or updates a release, converging racing draft creators.
+// EnsureRelease creates or updates a release; it needs a token, checked before any
+// request. Only explicitly set name and body that differ are sent, so an unchanged
+// release costs the lookup alone, with no PATCH.
+//
+// Racing draft creators converge by deleting their newer duplicate, but only when the
+// lookup after the creation already shows the other draft; otherwise both remain.
 func (c *GitHubClient) EnsureRelease(ctx context.Context,
 	opts ...ReleaseOption) (*Release, error) {
+	if c.token == "" {
+		return nil, fmt.Errorf("EnsureRelease: token: %w", ErrMissingOption)
+	}
 	r := releaseOptions(opts)
 	rel, err := c.FindRelease(ctx, opts...)
 	if err != nil {
@@ -404,6 +413,7 @@ func (c *GitHubClient) updateRelease(ctx context.Context, rel *Release,
 type assetConfig struct {
 	release, id int64
 	path, name  string
+	nameSet     bool
 	replace     bool
 }
 
@@ -420,12 +430,21 @@ func WithAssetPath(path string) AssetOption {
 	return func(c *assetConfig) { c.path = path }
 }
 
-// WithAssetName overrides the uploaded base name.
+// WithAssetName overrides the uploaded name, which defaults to the base name of the
+// path. Either must be one nonempty UTF-8 path segment without control characters.
+//
+// "." and ".." fail, and so does an explicitly empty name, instead of falling back to
+// the default.
 func WithAssetName(name string) AssetOption {
-	return func(c *assetConfig) { c.name = name }
+	return func(c *assetConfig) { c.name, c.nameSet = name, true }
 }
 
-// WithAssetReplace deletes only matching names and retries duplicate-name conflicts.
+// WithAssetReplace deletes only assets with exactly the same name and retries
+// duplicate-name conflicts.
+//
+// GitHub renames names with special characters, such as a space or a leading period,
+// when it stores them; replacing such an asset needs WithAssetName with the stored
+// name, or the upload ends with 422.
 func WithAssetReplace(on bool) AssetOption {
 	return func(c *assetConfig) { c.replace = on }
 }
@@ -473,11 +492,32 @@ func getPages[T any](ctx context.Context, c *GitHubClient, next string) ([]T, er
 	return items, nil
 }
 
-// UploadAsset reopens the file on rate-limit or connection failures and reports progress.
-// Transport, timeout, server and response-reading errors stop to avoid duplicate uploads.
-// Replacement allows at most three cleanup/upload cycles on duplicate-name errors.
+// UploadAsset uploads a file as a release asset and reports progress. It needs a
+// token; the name and the file are checked before any request.
+//
+// The file must be a regular file, and a probe of its last reported byte must agree
+// with its size. A FIFO fails, as does a virtual file with data behind a reported
+// size of 0 or with less data than its size.
+//
+// A virtual file, as in /proc or /sys, that is really empty or matches its size is
+// sent like any other.
+//
+// Every attempt reopens the file, which must stay a regular file at least as long as
+// at the start; bytes after that size are not sent. A failure while the file is sent
+// stops with an error naming the path.
+//
+// A rate limit, or a connection never made, repeats the upload with the full body.
+// Other failures, 408 and 5xx stop, as does a connection broken once the body may be
+// sent: GitHub may have the asset.
+//
+// Replacement deletes the matching assets first and allows at most three
+// cleanup/upload cycles on duplicate names. A failed or canceled upload leaves the
+// release without them; repeat the call.
 func (c *GitHubClient) UploadAsset(ctx context.Context,
 	opts ...AssetOption) (*Asset, error) {
+	if c.token == "" {
+		return nil, fmt.Errorf("UploadAsset: token: %w", ErrMissingOption)
+	}
 	a := assetOptions(opts)
 	if a.release <= 0 {
 		return nil, fmt.Errorf("UploadAsset: release: %w", ErrMissingOption)
@@ -485,16 +525,17 @@ func (c *GitHubClient) UploadAsset(ctx context.Context,
 	if a.path == "" {
 		return nil, fmt.Errorf("UploadAsset: path: %w", ErrMissingOption)
 	}
-	if a.name == "" {
+	if !a.nameSet {
 		a.name = filepath.Base(a.path)
 	}
-	info, err := os.Stat(a.path)
+	if !validSegment(a.name) {
+		return nil, fmt.Errorf("UploadAsset: invalid asset name %q", a.name)
+	}
+	f, size, err := openRegularFile(a.path)
 	if err != nil {
-		return nil, fmt.Errorf("stat asset: %w", err)
+		return nil, fmt.Errorf("UploadAsset: %w", err)
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("asset is not a file: %s", a.path)
-	}
+	_ = f.Close()
 	u := c.upload + "/repos/" + c.repo + "/releases/" + strconv.FormatInt(a.release, 10) +
 		"/assets?name=" + url.QueryEscape(a.name)
 	for range 3 {
@@ -512,7 +553,7 @@ func (c *GitHubClient) UploadAsset(ctx context.Context,
 			}
 		}
 		var asset Asset
-		_, err = c.request(ctx, http.MethodPost, u, nil, &asset, a.path, info.Size())
+		_, err = c.request(ctx, http.MethodPost, u, nil, &asset, a.path, size)
 		if err == nil {
 			return &asset, nil
 		}
@@ -525,8 +566,12 @@ func (c *GitHubClient) UploadAsset(ctx context.Context,
 	return nil, err
 }
 
-// DeleteAsset deletes an asset; an already absent asset is not an error.
+// DeleteAsset deletes an asset; an already absent asset is not an error. It needs a
+// token, checked before any request.
 func (c *GitHubClient) DeleteAsset(ctx context.Context, opts ...AssetOption) error {
+	if c.token == "" {
+		return fmt.Errorf("DeleteAsset: token: %w", ErrMissingOption)
+	}
 	a := assetOptions(opts)
 	if a.id <= 0 {
 		return fmt.Errorf("DeleteAsset: id: %w", ErrMissingOption)
@@ -539,8 +584,12 @@ func (c *GitHubClient) DeleteAsset(ctx context.Context, opts ...AssetOption) err
 	return err
 }
 
-// DeleteRelease deletes a release; an already absent release is not an error.
+// DeleteRelease deletes a release; an already absent release is not an error. It
+// needs a token, checked before any request.
 func (c *GitHubClient) DeleteRelease(ctx context.Context, opts ...ReleaseOption) error {
+	if c.token == "" {
+		return fmt.Errorf("DeleteRelease: token: %w", ErrMissingOption)
+	}
 	r := releaseOptions(opts)
 	if r.id <= 0 {
 		return fmt.Errorf("DeleteRelease: id: %w", ErrMissingOption)
@@ -555,6 +604,25 @@ func (c *GitHubClient) DeleteRelease(ctx context.Context, opts ...ReleaseOption)
 func isGitHubStatus(err error, code int) bool {
 	var api *GitHubAPIError
 	return errors.As(err, &api) && api.StatusCode == code
+}
+
+// openUpload opens an upload file for one attempt and yields exactly size bytes; a
+// file swapped for another type or cut shorter since the start fails.
+func openUpload(file string, size int64) (io.ReadCloser, error) {
+	f, length, err := openRegularFile(file)
+	if err != nil {
+		return nil, err
+	}
+	if length < size {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: shorter than %d bytes", file, size)
+	}
+	return &uploadBody{exactReader{file: f, left: size, path: file}, f}, nil
+}
+
+type uploadBody struct {
+	exactReader
+	io.Closer
 }
 
 func (c *GitHubClient) request(ctx context.Context, method, u string, payload []byte,
@@ -576,7 +644,7 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 				req.Header.Set("Content-Type", "application/json")
 			}
 			if file != "" {
-				f, openErr := os.Open(file)
+				f, openErr := openUpload(file, size)
 				if openErr != nil {
 					return &stopRetry{fmt.Errorf("open asset: %w", openErr)}
 				}
@@ -586,8 +654,15 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 				defer func() { bar.Finish(err) }()
 				req.Body = bar.WrapReader(f)
 				req.ContentLength = size
+				// A redirect or a retry on a stale connection sends the body again; the
+				// default GetBody would send the empty payload instead of the file.
+				req.GetBody = func() (io.ReadCloser, error) {
+					return openUpload(file, size)
+				}
 				if size == 0 {
+					// Any other body of length 0 counts as unknown length and goes chunked.
 					req.Body = http.NoBody
+					req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
 				}
 				req.Header.Set("Content-Type", "application/octet-stream")
 			}

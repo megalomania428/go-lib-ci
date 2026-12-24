@@ -18,10 +18,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type apiStep struct {
@@ -292,7 +295,7 @@ func TestGitHubClient_FindRelease(t *testing.T) {
 		{
 			method: "GET",
 			path:   releasePath + "?page=2",
-			body: `[{"id":8,"draft":true,"tag_name":"other"},{"id` +
+			body: `[{"id":2,"draft":true,"tag_name":"other"},{"id` +
 				`":3,"draft":true,"tag_name":"v999"},{"id":7,"d` +
 				`raft":true,"tag_name":"v999"}]`,
 		},
@@ -1273,6 +1276,394 @@ func TestGitHubClientEmptyAsset(t *testing.T) {
 	if _, err := c.UploadAsset(context.Background(), WithAssetRelease(1),
 		WithAssetPath(file)); err != nil {
 		t.Fatal(err)
+	}
+}
+func TestGitHubClient_WritesNeedToken(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "asset")
+	if err := os.WriteFile(file, []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var lock sync.Mutex
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+		r *http.Request) {
+		lock.Lock()
+		sent = append(sent, r.Method+" "+r.Header.Get("Authorization"))
+		lock.Unlock()
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `[]`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	client := func(token string) *GitHubClient {
+		c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken(token),
+			WithGitHubAnonymous(true), WithGitHubAPIBaseURL(server.URL),
+			WithGitHubUploadBaseURL(server.URL), WithGitHubHTTPClient(server.Client()),
+			WithGitHubBackoff(BackoffOptions{MaxRetriesTime: -1}),
+			WithGitHubNoProgressBar(true), WithGitHubStderr(io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	ctx := context.Background()
+	c := client("")
+	for _, tt := range []struct {
+		name  string
+		write func() error
+	}{
+		{"EnsureRelease", func() error {
+			_, err := c.EnsureRelease(ctx, WithReleaseTag("v1"))
+			return err
+		}},
+		{"UploadAsset", func() error {
+			_, err := c.UploadAsset(ctx, WithAssetRelease(1), WithAssetPath(file),
+				WithAssetReplace(true))
+			return err
+		}},
+		{"DeleteAsset", func() error { return c.DeleteAsset(ctx, WithAssetID(1)) }},
+		{"DeleteRelease", func() error { return c.DeleteRelease(ctx, WithReleaseID(1)) }},
+		{"EnsureRelease", func() error {
+			_, err := c.EnsureRelease(ctx)
+			return err
+		}},
+		{"UploadAsset", func() error {
+			_, err := c.UploadAsset(ctx)
+			return err
+		}},
+		{"DeleteAsset", func() error { return c.DeleteAsset(ctx) }},
+		{"DeleteRelease", func() error { return c.DeleteRelease(ctx) }},
+	} {
+		if err := tt.write(); !errors.Is(err, ErrMissingOption) ||
+			!strings.Contains(err.Error(), tt.name+": token") {
+			t.Errorf("%s without a token: %v", tt.name, err)
+		}
+	}
+	lock.Lock()
+	written := len(sent)
+	lock.Unlock()
+	if written != 0 {
+		t.Fatalf("writes without a token sent %d requests", written)
+	}
+	if _, err := c.FindRelease(ctx, WithReleaseTag("v1"),
+		WithReleaseDraft(true)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListAssets(ctx, WithAssetRelease(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := client("secret").DeleteAsset(ctx, WithAssetID(1)); err != nil {
+		t.Fatal(err)
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	want := []string{"GET ", "GET ", "DELETE Bearer secret"}
+	if !reflect.DeepEqual(sent, want) {
+		t.Fatalf("requests %q, want %q", sent, want)
+	}
+}
+func TestGitHubClient_WritesCanceled(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "asset")
+	if err := os.WriteFile(file, []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := githubSequence(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, ensure := c.EnsureRelease(ctx, WithReleaseTag("v1"))
+	_, upload := c.UploadAsset(ctx, WithAssetRelease(1), WithAssetPath(file),
+		WithAssetReplace(true))
+	for i, err := range []error{ensure, upload, c.DeleteAsset(ctx, WithAssetID(1)),
+		c.DeleteRelease(ctx, WithReleaseID(1))} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("write %d with a canceled context: %v", i, err)
+		}
+	}
+}
+func TestGitHubClient_UploadAssetName(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "payload")
+	control := filepath.Join(dir, "bad\nname")
+	for _, path := range []string{file, control} {
+		if err := os.WriteFile(path, []byte("content"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := githubSequence(t, nil)
+	for i, opts := range [][]AssetOption{
+		{WithAssetPath(file), WithAssetName("")},
+		{WithAssetPath(file), WithAssetName(".")},
+		{WithAssetPath(file), WithAssetName("..")},
+		{WithAssetPath(file), WithAssetName("dir/asset")},
+		{WithAssetPath(file), WithAssetName("bad\x00name")},
+		{WithAssetPath(file), WithAssetName("bad\xff")},
+		{WithAssetPath(control)},
+		{WithAssetPath(file + "/..")},
+	} {
+		opts = append(opts, WithAssetRelease(1), WithAssetReplace(true))
+		if _, err := c.UploadAsset(context.Background(), opts...); err == nil ||
+			!strings.Contains(err.Error(), "invalid asset name") {
+			t.Errorf("case %d: %v", i, err)
+		}
+	}
+}
+func TestGitHubClient_UploadAssetFileChanges(t *testing.T) {
+	const content = "content"
+	replace := func(create func(string) error) func(string) error {
+		return func(path string) error {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			return create(path)
+		}
+	}
+	fifo := func(path string) error { return unix.Mkfifo(path, 0o600) }
+	directory := func(path string) error { return os.Mkdir(path, 0o755) }
+	for _, tt := range []struct {
+		name   string
+		change func(string) error
+		posts  int
+		want   string
+	}{
+		{"fifo", replace(fifo), 0, "not a regular file"},
+		{"directory", replace(directory), 0, "not a regular file"},
+		{"shorter", func(path string) error { return os.Truncate(path, 3) }, 0,
+			"shorter than 7 bytes"},
+		{"longer", func(path string) error {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				return err
+			}
+			_, err = io.WriteString(f, " appended")
+			return errors.Join(err, f.Close())
+		}, 1, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "asset")
+			if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var lock sync.Mutex
+			var retries strings.Builder
+			posts := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+				r *http.Request) {
+				if r.Method == http.MethodGet {
+					if err := tt.change(file); err != nil {
+						t.Error(err)
+					}
+					_, _ = io.WriteString(w, `[]`)
+					return
+				}
+				data, err := io.ReadAll(r.Body)
+				lock.Lock()
+				posts++
+				lock.Unlock()
+				if err != nil || string(data) != content ||
+					r.ContentLength != int64(len(content)) {
+					t.Errorf("upload %q, length %d, error %v", data, r.ContentLength, err)
+				}
+				_, _ = io.WriteString(w, `{"id":1}`)
+			}))
+			t.Cleanup(server.Close)
+			c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("token"),
+				WithGitHubAPIBaseURL(server.URL), WithGitHubUploadBaseURL(server.URL),
+				WithGitHubHTTPClient(server.Client()), WithGitHubBackoff(fastBackoff()),
+				WithGitHubNoProgressBar(true), WithGitHubStderr(&retries))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.UploadAsset(context.Background(), WithAssetRelease(1),
+					WithAssetPath(file), WithAssetReplace(true))
+				done <- err
+			}()
+			select {
+			case err = <-done:
+			case <-time.After(lockPatience):
+				t.Fatal("UploadAsset hung on the changed file")
+			}
+			lock.Lock()
+			got := posts
+			lock.Unlock()
+			if got != tt.posts || (err == nil) != (tt.want == "") ||
+				(err != nil && !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("posts %d, error %v, want %d posts and %q",
+					got, err, tt.posts, tt.want)
+			}
+			if strings.Contains(retries.String(), "failed:") {
+				t.Fatalf("the changed file was retried:\n%s", retries.String())
+			}
+		})
+	}
+}
+func TestGitHubClient_UploadAssetRedirect(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "asset")
+	for _, tt := range []struct {
+		name, content string
+		cut           bool
+		want          []string
+		err           string
+	}{
+		{"resent", "content", false, []string{
+			`/repos/o/r/releases/1/assets 7 [] "content"`, `/moved 7 [] "content"`}, ""},
+		{"empty", "", false, []string{
+			`/repos/o/r/releases/1/assets 0 [] ""`, `/moved 0 [] ""`}, ""},
+		{"shortened", "content", true, []string{
+			`/repos/o/r/releases/1/assets 7 [] "content"`}, "shorter than 7 bytes"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := os.WriteFile(file, []byte(tt.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var lock sync.Mutex
+			var got []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+				r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				lock.Lock()
+				got = append(got, fmt.Sprintf("%s %d %v %q", r.URL.Path, r.ContentLength,
+					r.TransferEncoding, data))
+				lock.Unlock()
+				if r.URL.Path == "/moved" {
+					_, _ = io.WriteString(w, `{"id":1}`)
+					return
+				}
+				if tt.cut {
+					if err := os.Truncate(file, 3); err != nil {
+						t.Error(err)
+					}
+				}
+				http.Redirect(w, r, "/moved", http.StatusTemporaryRedirect)
+			}))
+			t.Cleanup(server.Close)
+			var retries strings.Builder
+			c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("token"),
+				WithGitHubAPIBaseURL(server.URL), WithGitHubUploadBaseURL(server.URL),
+				WithGitHubHTTPClient(server.Client()), WithGitHubBackoff(fastBackoff()),
+				WithGitHubNoProgressBar(true), WithGitHubStderr(&retries))
+			if err != nil {
+				t.Fatal(err)
+			}
+			asset, err := c.UploadAsset(context.Background(), WithAssetRelease(1),
+				WithAssetPath(file))
+			lock.Lock()
+			defer lock.Unlock()
+			if !reflect.DeepEqual(got, tt.want) || (err == nil) != (tt.err == "") ||
+				(err != nil && !strings.Contains(err.Error(), tt.err)) ||
+				(err == nil && asset.ID != 1) || strings.Contains(retries.String(), "failed:") {
+				t.Fatalf("asset %+v, error %v, requests %q, retries %q, want %q and %q",
+					asset, err, got, retries.String(), tt.want, tt.err)
+			}
+		})
+	}
+}
+func TestGitHubClient_UploadAssetVirtualFile(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc/self/cmdline reports size 0 only on Linux")
+	}
+	c := githubSequence(t, nil)
+	_, err := c.UploadAsset(context.Background(), WithAssetRelease(1),
+		WithAssetPath("/proc/self/cmdline"), WithAssetReplace(true))
+	if err == nil || !strings.Contains(err.Error(), "data does not match the size 0") {
+		t.Fatalf("UploadAsset(/proc/self/cmdline): %v", err)
+	}
+}
+
+// truncatingProgress shortens the upload file when the request starts reading it.
+type truncatingProgress struct {
+	releaseTestProgress
+	path      string
+	truncated error
+}
+
+func (p *truncatingProgress) WrapReader(r io.Reader) io.ReadCloser {
+	p.truncated = os.Truncate(p.path, 3)
+	return io.NopCloser(r)
+}
+func TestGitHubClient_UploadAssetReadFailure(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "asset")
+	if err := os.WriteFile(file, []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bar := &truncatingProgress{path: file}
+	original := releaseProgressBar
+	releaseProgressBar = func(context.Context, ProgressOptions) ProgressBar { return bar }
+	t.Cleanup(func() { releaseProgressBar = original })
+	calls := 0
+	c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("token"),
+		WithGitHubBackoff(fastBackoff()), WithGitHubStderr(io.Discard),
+		WithGitHubHTTPClient(&http.Client{Transport: testRoundTrip(
+			func(r *http.Request) (*http.Response, error) {
+				calls++
+				if _, err := io.ReadAll(r.Body); err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: 201, Header: http.Header{},
+					Body: io.NopCloser(strings.NewReader(`{"id":1}`))}, nil
+			})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.UploadAsset(context.Background(), WithAssetRelease(1), WithAssetPath(file))
+	if bar.truncated != nil || calls != 1 || !errors.Is(err, io.ErrUnexpectedEOF) ||
+		!strings.Contains(err.Error(), file) || bar.err == nil {
+		t.Fatalf("UploadAsset() error %v, calls %d, progress %v, truncate %v",
+			err, calls, bar.err, bar.truncated)
+	}
+}
+func TestGitHubClient_UploadAssetBases(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "asset.bin")
+	if err := os.WriteFile(file, []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var lock sync.Mutex
+	var api, upload []string
+	record := func(calls *[]string, r *http.Request) {
+		lock.Lock()
+		defer lock.Unlock()
+		*calls = append(*calls, r.Method+" "+r.URL.RequestURI())
+	}
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+		r *http.Request) {
+		record(&api, r)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `[{"id":4,"name":"asset.bin"}]`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(apiServer.Close)
+	uploadServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+		r *http.Request) {
+		record(&upload, r)
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, `{"id":5}`)
+	}))
+	t.Cleanup(uploadServer.Close)
+	c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("token"),
+		WithGitHubAPIBaseURL(apiServer.URL), WithGitHubUploadBaseURL(uploadServer.URL),
+		WithGitHubBackoff(BackoffOptions{MaxRetriesTime: -1}),
+		WithGitHubNoProgressBar(true), WithGitHubStderr(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset, err := c.UploadAsset(context.Background(), WithAssetRelease(1),
+		WithAssetPath(file), WithAssetReplace(true))
+	lock.Lock()
+	defer lock.Unlock()
+	wantAPI := []string{"GET /repos/o/r/releases/1/assets?per_page=100",
+		"DELETE /repos/o/r/releases/assets/4"}
+	wantUpload := []string{"POST /repos/o/r/releases/1/assets?name=asset.bin"}
+	if err != nil || asset.ID != 5 || !reflect.DeepEqual(api, wantAPI) ||
+		!reflect.DeepEqual(upload, wantUpload) {
+		t.Fatalf("asset %+v, error %v, API %q, upload %q", asset, err, api, upload)
 	}
 }
 func TestGitHubClientDisconnect(t *testing.T) {
