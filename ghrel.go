@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // FetchOptions controls FetchGitHubRelease.
@@ -21,23 +23,38 @@ type FetchOptions struct {
 	// Tag identifies the release. Empty means "latest". An invalid nonempty tag
 	// fails before directory creation, even when FallbackToExisting is set.
 	Tag string
-	// AssetName is the exact asset file name to download.
+	// AssetName is the exact asset file name to download. It must be a nonempty
+	// valid UTF-8 path segment other than "." and "..", without backslashes or
+	// control characters, otherwise it fails before any request.
 	AssetName string
-	// DestDir is the target directory. The final path is DestDir/AssetName.
-	// When empty, the current working directory is used.
+	// DestDir is the target directory, by default the working directory. A relative
+	// one is joined to the working directory with symlinks resolved.
+	//
+	// The returned path keeps other symlinks, except before "..": as for the system,
+	// ".." after a symlink leaves its target.
 	DestDir string
 	// FileMode is applied to the downloaded file. Defaults to 0o755.
 	FileMode os.FileMode
 	// Token is a GitHub token used for authentication. Required for private
 	// repositories.
 	Token string
-	// SkipVerify disables sha256 verification against the asset .digest
-	// field returned by the API. When false (the default) and the API
-	// exposes a digest, the downloaded file is verified and a mismatch
-	// causes an error.
+	// SkipVerify ignores the asset digest returned by the API, even a malformed one:
+	// the asset is always downloaded instead of reusing the local file, and the
+	// download is not verified.
+	//
+	// FallbackToExisting may still keep the local file when the lookup or the
+	// download fails.
+	//
+	// When false (the default), a digest must be empty or "sha256:" with 64 hex
+	// digits in any case. An empty digest skips verification, any other form fails.
 	SkipVerify bool
-	// FallbackToExisting returns the existing file at DestDir/AssetName when
-	// either the API request or the download fails after all retries.
+	// FallbackToExisting returns the existing regular file at DestDir/AssetName
+	// when the release lookup or the download fails after all retries. Symlinks,
+	// FIFOs and other special files are never kept.
+	//
+	// Cancellation, invalid options, a directory error, an invalid digest or asset
+	// URL and a stale partial file that cannot be removed never fall back. A
+	// failing notice write does not change the result.
 	FallbackToExisting bool
 	// ConnectTimeout limits the TCP connect, TLS handshake and response. Zero
 	// keeps the default of 11 seconds.
@@ -93,6 +110,7 @@ type FetchReleaseOption func(*fetchReleaseConfig)
 
 type fetchReleaseConfig struct {
 	tag, asset, destDir  string
+	tagSet               bool
 	mode                 os.FileMode
 	skipVerify, fallback bool
 	stallTimeout         time.Duration
@@ -102,9 +120,10 @@ type fetchReleaseConfig struct {
 }
 
 // WithFetchTag selects the release by tag, using the rules of WithReleaseTag.
-// An empty tag selects the latest release.
+// An explicit empty tag fails before any request, so an unset variable cannot
+// fetch the latest release by accident; omit the option to select it.
 func WithFetchTag(tag string) FetchReleaseOption {
-	return func(c *fetchReleaseConfig) { c.tag = tag }
+	return func(c *fetchReleaseConfig) { c.tag, c.tagSet = tag, true }
 }
 
 // WithFetchAsset sets the required exact asset file name to download.
@@ -112,8 +131,8 @@ func WithFetchAsset(name string) FetchReleaseOption {
 	return func(c *fetchReleaseConfig) { c.asset = name }
 }
 
-// WithFetchDestDir sets the target directory. The final path is dir/asset. When
-// empty, the current working directory is used.
+// WithFetchDestDir sets the target directory, by default the working directory.
+// The returned path keeps symlinks, except before "..", as FetchOptions.DestDir.
 func WithFetchDestDir(dir string) FetchReleaseOption {
 	return func(c *fetchReleaseConfig) { c.destDir = dir }
 }
@@ -123,14 +142,15 @@ func WithFetchFileMode(mode os.FileMode) FetchReleaseOption {
 	return func(c *fetchReleaseConfig) { c.mode = mode }
 }
 
-// WithFetchSkipVerify skips reusing a local file whose sha256 matches the API
-// digest. The download itself is still verified against that digest.
+// WithFetchSkipVerify ignores the API digest, even a malformed one: the asset is
+// always downloaded instead of reusing the local file, and the download is not
+// verified. The fallback of WithFetchFallback still applies.
 func WithFetchSkipVerify(on bool) FetchReleaseOption {
 	return func(c *fetchReleaseConfig) { c.skipVerify = on }
 }
 
-// WithFetchFallback returns the existing file at the destination when the release
-// lookup or the download fails.
+// WithFetchFallback returns the existing regular file at the destination when the
+// release lookup or the download fails, with the limits of FallbackToExisting.
 func WithFetchFallback(on bool) FetchReleaseOption {
 	return func(c *fetchReleaseConfig) { c.fallback = on }
 }
@@ -178,6 +198,9 @@ func WithFetchStdout(w io.Writer) FetchReleaseOption {
 // reset on top of the backoff.
 //
 // The lookup response body keeps the client watchdog whatever StallTimeout is.
+//
+// An empty Tag selects the latest release. Asset names, digests, asset URLs, local
+// files and cancellation follow the rules of FetchRelease.
 func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) {
 	// applyDownloadDefaults builds the default *http.Client from ConnectTimeout,
 	// so the lookup and the asset download share it.
@@ -203,7 +226,6 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 		return "", err
 	}
 	fetchOpts := []FetchReleaseOption{
-		WithFetchTag(opts.Tag),
 		WithFetchAsset(opts.AssetName),
 		WithFetchDestDir(opts.DestDir),
 		WithFetchFileMode(opts.FileMode),
@@ -213,14 +235,31 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 		WithFetchStallLimit(opts.StallLimit),
 		WithFetchStdout(opts.Stdout),
 	}
+	// WithFetchTag("") fails, but an empty Tag still means the latest release.
+	if opts.Tag != "" {
+		fetchOpts = append(fetchOpts, WithFetchTag(opts.Tag))
+	}
 	if opts.CIMode != nil {
 		fetchOpts = append(fetchOpts, WithFetchCIMode(*opts.CIMode))
 	}
 	return c.FetchRelease(ctx, fetchOpts...)
 }
 
+// fetchMkdirAll creates the destination directory; tests replace it to cancel the
+// context while the directory is being created.
+var fetchMkdirAll = os.MkdirAll
+
+// fetchRemove removes a stale partial file; tests replace it to make the removal
+// fail.
+var fetchRemove = os.Remove
+
+// fetchLstat inspects local files; tests replace it to see which local steps run.
+var fetchLstat = os.Lstat
+
 // FetchRelease downloads the named asset of the release selected by WithFetchTag,
-// or of the latest release, into the destination directory and returns the path.
+// or of the latest release, into the destination directory.
+//
+// It returns the absolute path; WithFetchDestDir tells how symlinks stay in it.
 //
 // The lookup goes through the client request with its response watchdog: 5xx and
 // 408 answers are retried, 429 and rate-limited 403 wait for the server, other 4xx
@@ -230,17 +269,41 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 // watchdog and sha256 verification when the API exposes a digest.
 //
 // The client token, backoff, progress setting and stderr serve both steps.
-// Invalid tags fail before directory creation and cannot trigger fallback.
+// Invalid asset names and tags, including an explicit empty tag, fail before
+// directory creation and cannot trigger fallback.
+//
+// The asset URL must stay on the API origin without credentials, because the first
+// asset request carries the token. A digest that is neither empty nor "sha256:" with
+// 64 hex digits fails unless verification is skipped.
+//
+// Only a regular file at the destination is reused or kept as a fallback, and its
+// mode stays as it is.
+//
+// A canceled context never reuses or keeps such a file, but a download whose body
+// was already read may still complete and stay in place.
+//
+// Without a digest to verify, a partial file left by an earlier run is removed
+// instead of resumed.
+//
+// Retries within one call still resume their own partial file, and without a
+// digest nothing shows that the asset did not change between them.
 func (c *GitHubClient) FetchRelease(ctx context.Context,
 	opts ...FetchReleaseOption) (string, error) {
 	f := &fetchReleaseConfig{}
 	for _, opt := range opts {
 		opt(f)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if f.asset == "" {
 		return "", fmt.Errorf("FetchRelease: asset: %w", ErrMissingOption)
 	}
-	if f.tag != "" && !validReleaseTag(f.tag) {
+	// A backslash separates paths on Windows and is no valid GitHub asset name.
+	if !validSegment(f.asset) || strings.ContainsRune(f.asset, '\\') {
+		return "", errors.New("FetchRelease: invalid asset name")
+	}
+	if f.tagSet && !validReleaseTag(f.tag) {
 		return "", errors.New("FetchRelease: invalid tag")
 	}
 	dl := DownloadOptions{
@@ -260,56 +323,164 @@ func (c *GitHubClient) FetchRelease(ctx context.Context,
 	}
 	applyDownloadDefaults(&dl)
 	destDir := f.destDir
-	if destDir == "" {
-		wd, err := os.Getwd()
+	if !filepath.IsAbs(destDir) {
+		// The kernel reports the working directory with symlinks resolved, as Rust's
+		// current_dir does; os.Getwd may return the logical $PWD instead.
+		wd, err := unix.Getwd()
 		if err != nil {
 			return "", fmt.Errorf("resolve working directory: %w", err)
 		}
-		destDir = wd
+		// Unlike filepath.Join, concatenation keeps ".." for MkdirAll and the system.
+		destDir = wd + string(filepath.Separator) + destDir
 	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return "", fmt.Errorf("mkdir %s: %w", destDir, err)
+	dirErr := fetchMkdirAll(destDir, 0o755)
+	if dirErr != nil {
+		dirErr = fmt.Errorf("mkdir %s: %w", destDir, dirErr)
+	} else if ctx.Err() == nil {
+		destDir, dirErr = resolveDotDot(destDir)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if dirErr != nil {
+		return "", dirErr
 	}
 	dest := filepath.Join(destDir, f.asset)
 	asset, err := c.releaseAsset(ctx, f.tag, f.asset)
 	if err != nil {
-		if f.fallback && fileExists(dest) {
-			fmt.Fprintf(
-				dl.Stderr, "==> %s: API unavailable, using existing binary\n",
-				f.asset,
-			)
-			return dest, nil
+		return f.keepExisting(ctx, dl.Stderr, dest, "API unavailable", err)
+	}
+	var want string
+	var digestErr error
+	if !f.skipVerify {
+		want, digestErr = parseDigest(asset.Digest)
+	}
+	reuse := false
+	var staleErr error
+	switch {
+	case ctx.Err() != nil:
+		// A context canceled with the answer starts no local step.
+	case want != "":
+		// A context canceled during Lstat skips hashing a possibly large file; a
+		// read error only means that it cannot be reused.
+		if localAsset(dest) && ctx.Err() == nil {
+			local, err := sha256File(dest)
+			reuse = err == nil && local == want
 		}
+	case digestErr == nil:
+		// Only a digest shows that a partial file of an earlier run belongs to the
+		// same asset; resuming it unchecked could join two different files. A
+		// missing one is left alone: a read-only directory refuses even that removal.
+		part := partPath(&dl, dest)
+		_, err := fetchLstat(part)
+		switch {
+		case err == nil && ctx.Err() == nil:
+			staleErr = fetchRemove(part)
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			// A partial file that cannot be inspected might still be resumed.
+			staleErr = err
+		}
+	}
+	// A cancellation that arrived with the answer or during a local step beats
+	// errors in the metadata, a failed removal and the reuse of the local file.
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	remoteDigest := parseDigest(asset.Digest)
-	if !f.skipVerify && remoteDigest != "" {
-		if fileExists(dest) {
-			local, err := sha256File(dest)
-			if err == nil && local == remoteDigest {
-				fmt.Fprintf(
-					dl.Stdout, "==> %s: up to date, skipping download\n",
-					f.asset,
-				)
-				return dest, nil
-			}
-		}
+	if digestErr != nil {
+		return "", digestErr
+	}
+	if reuse {
+		fmt.Fprintf(dl.Stdout, "==> %s: up to date, skipping download\n", f.asset)
+		return f.done(ctx, dest)
 	}
 	if asset.URL == "" {
 		return "", errors.New("empty asset URL in release payload")
 	}
-	dl.WantDigest = remoteDigest
+	if !c.onAPIOrigin(asset.URL) {
+		return "", errors.New(
+			"FetchRelease: asset URL must be on the API origin without credentials")
+	}
+	if staleErr != nil && !errors.Is(staleErr, os.ErrNotExist) {
+		return "", fmt.Errorf("stale partial file: %w", staleErr)
+	}
+	dl.WantDigest = want
 	if err := downloadWithRetry(ctx, &dl, asset.URL, dest); err != nil {
-		if f.fallback && fileExists(dest) {
-			fmt.Fprintf(
-				dl.Stderr, "==> %s: download failed, using existing binary\n",
-				f.asset,
-			)
-			return dest, nil
+		return f.keepExisting(ctx, dl.Stderr, dest, "download failed", err)
+	}
+	return dest, nil
+}
+
+// keepExisting returns the existing regular file after a final lookup or download
+// error when fallback is on. A canceled context never falls back: the caller asked
+// to stop, not to keep an old binary.
+func (f *fetchReleaseConfig) keepExisting(ctx context.Context, w io.Writer, dest,
+	what string, err error) (string, error) {
+	// A canceled context starts no Lstat; one canceled during it is checked below.
+	keep := false
+	if ctx.Err() == nil {
+		keep = f.fallback && localAsset(dest)
+	}
+	if cause := ctx.Err(); cause != nil {
+		// An error that already reports the cancellation keeps its context and the
+		// last error Retry attached, if any; any other one is attached to it.
+		if !errors.Is(err, cause) {
+			err = retryCanceled(cause, err, nil)
 		}
 		return "", err
 	}
+	if !keep {
+		return "", err
+	}
+	fmt.Fprintf(w, "==> %s: %s, using existing binary\n", f.asset, what)
+	return f.done(ctx, dest)
+}
+
+// done lets a cancellation from a notice writer win over a local success. Write
+// errors themselves are ignored: they do not make the file unusable.
+func (f *fetchReleaseConfig) done(ctx context.Context, dest string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	return dest, nil
+}
+
+// resolveDotDot resolves symlinks in the absolute dir only up to its last "..",
+// and later symlinks stay in the path.
+//
+// The system applies ".." to the target of a symlink, while filepath.Join and the
+// download helpers drop both lexically.
+func resolveDotDot(dir string) (string, error) {
+	elems := strings.Split(dir, string(filepath.Separator))
+	last := -1
+	for i, elem := range elems {
+		if elem == ".." {
+			last = i
+		}
+	}
+	if last < 0 {
+		return filepath.Clean(dir), nil
+	}
+	head := strings.Join(elems[:last+1], string(filepath.Separator))
+	resolved, err := filepath.EvalSymlinks(head)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", head, err)
+	}
+	return filepath.Join(append([]string{resolved}, elems[last+1:]...)...), nil
+}
+
+// localAsset accepts only a regular file at path itself. A final symlink or a
+// special file is neither reused nor kept, and hashing a FIFO would block.
+func localAsset(path string) bool {
+	info, err := fetchLstat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// onAPIOrigin keeps the token on the configured API: the first asset request
+// carries it, and only redirects to other origins drop it.
+func (c *GitHubClient) onAPIOrigin(raw string) bool {
+	u, err := url.Parse(raw)
+	api, apiErr := url.Parse(c.api)
+	return err == nil && apiErr == nil && validGitHubURL(u) && sameOrigin(u, api)
 }
 
 // releaseAsset finds the named asset of the tagged release, or of the latest one
@@ -336,14 +507,18 @@ func (c *GitHubClient) releaseAsset(ctx context.Context, tag, name string) (*ghA
 	)
 }
 
-func parseDigest(raw string) string {
+// parseDigest returns the lowercase hex of a "sha256:<64 hex>" digest. An empty
+// digest, as on assets uploaded before GitHub computed one, gives "" and no
+// verification; any other form fails instead of silently disabling it.
+func parseDigest(raw string) (string, error) {
 	if raw == "" {
-		return ""
+		return "", nil
 	}
-	if strings.HasPrefix(raw, "sha256:") {
-		return strings.TrimPrefix(raw, "sha256:")
+	sum, ok := strings.CutPrefix(raw, "sha256:")
+	if !ok || len(sum) != 64 || strings.Trim(sum, "0123456789abcdefABCDEF") != "" {
+		return "", fmt.Errorf("FetchRelease: unsupported asset digest %q", raw)
 	}
-	return ""
+	return strings.ToLower(sum), nil
 }
 
 func tagLabel(tag string) string {

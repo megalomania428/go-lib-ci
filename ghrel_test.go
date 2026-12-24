@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,17 +19,23 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestParseDigest(t *testing.T) {
-	if got := parseDigest("sha256:abc"); got != "abc" {
-		t.Errorf("parseDigest returned %q", got)
+	hex64 := strings.Repeat("Ab", 32)
+	if got, err := parseDigest("sha256:" + hex64); err != nil ||
+		got != strings.ToLower(hex64) {
+		t.Errorf("parseDigest returned %q, %v", got, err)
 	}
-	if got := parseDigest("md5:abc"); got != "" { // DevSkim: ignore DS126858
-		t.Errorf("non-sha256 digest must be dropped, got %q", got)
+	for _, raw := range []string{"sha256:abc", "sha512:" + hex64, hex64} {
+		if got, err := parseDigest(raw); err == nil {
+			t.Errorf("parseDigest(%q) = %q, want an error", raw, got)
+		}
 	}
-	if got := parseDigest(""); got != "" {
-		t.Errorf("empty digest must remain empty, got %q", got)
+	if got, err := parseDigest(""); err != nil || got != "" {
+		t.Errorf("empty digest must remain empty, got %q, %v", got, err)
 	}
 }
 
@@ -640,12 +647,15 @@ func TestFetchGitHubReleaseNoRetryOnClientError(t *testing.T) {
 		name   string
 		status int
 		errSub string
+		tag    string
 	}{
 		{name: "unauthorized", status: http.StatusUnauthorized, errSub: "GitHub API 401"},
 		{name: "forbidden", status: http.StatusForbidden, errSub: "GitHub API 403"},
 		{name: "not found", status: http.StatusNotFound, errSub: "GitHub API 404"},
 		{name: "asset missing",
 			errSub: `asset "asset.bin" not found in release latest of o/r`},
+		{name: "asset missing in tag", tag: "v9",
+			errSub: `asset "asset.bin" not found in release v9 of o/r`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -657,7 +667,9 @@ func TestFetchGitHubReleaseNoRetryOnClientError(t *testing.T) {
 				}
 				writeRelease(w, r, "other.bin", "")
 			})
-			_, err := FetchGitHubRelease(context.Background(), lookupOptions(t, srv))
+			opts := lookupOptions(t, srv)
+			opts.Tag = tt.tag
+			_, err := FetchGitHubRelease(context.Background(), opts)
 			if err == nil || !strings.Contains(err.Error(), tt.errSub) {
 				t.Errorf("error = %v, want substring %q", err, tt.errSub)
 			}
@@ -782,9 +794,10 @@ func Test_parseDigest(t *testing.T) {
 		raw string
 	}
 	tests := []struct {
-		name string
-		args args
-		want string
+		name    string
+		args    args
+		want    string
+		wantErr bool
 	}{
 		{
 			name: "empty stays empty",
@@ -797,20 +810,42 @@ func Test_parseDigest(t *testing.T) {
 			want: strings.Repeat("a", 64),
 		},
 		{
-			name: "non-sha256 prefix dropped",
-			args: args{raw: "md5:abc"}, // DevSkim: ignore DS126858
-			want: "",
+			name: "upper case hex lowered",
+			args: args{raw: "sha256:" + strings.Repeat("A", 64)},
+			want: strings.Repeat("a", 64),
 		},
 		{
-			name: "no prefix dropped",
-			args: args{raw: "rawhex"},
-			want: "",
+			name:    "empty sha256 value rejected",
+			args:    args{raw: "sha256:"},
+			wantErr: true,
+		},
+		{
+			name:    "short sha256 value rejected",
+			args:    args{raw: "sha256:abc"},
+			wantErr: true,
+		},
+		{
+			name:    "non-hex sha256 value rejected",
+			args:    args{raw: "sha256:" + strings.Repeat("x", 64)},
+			wantErr: true,
+		},
+		{
+			name:    "non-sha256 prefix rejected",
+			args:    args{raw: "sha512:" + strings.Repeat("a", 64)},
+			wantErr: true,
+		},
+		{
+			name:    "no prefix rejected",
+			args:    args{raw: strings.Repeat("a", 64)},
+			wantErr: true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := parseDigest(tt.args.raw); got != tt.want {
-				t.Errorf("parseDigest() = %v, want %v", got, tt.want)
+			got, err := parseDigest(tt.args.raw)
+			if got != tt.want || (err != nil) != tt.wantErr {
+				t.Errorf("parseDigest() = %q, %v, want %q, error %v", got, err, tt.want,
+					tt.wantErr)
 			}
 		})
 	}
@@ -842,5 +877,783 @@ func Test_tagLabel(t *testing.T) {
 				t.Errorf("tagLabel() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// assetServer serves payload at /asset and answers other paths with handle; the
+// counter holds the number of asset requests.
+func assetServer(t *testing.T, payload []byte,
+	handle func(http.ResponseWriter, *http.Request)) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var assets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+		r *http.Request) {
+		if r.URL.Path == "/asset" {
+			assets.Add(1)
+			_, _ = w.Write(payload)
+			return
+		}
+		handle(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &assets
+}
+
+// writeAsset answers with a release whose single asset.bin has the given URL and
+// digest.
+func writeAsset(w http.ResponseWriter, u, digest string) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v1",
+		"assets": []map[string]any{{"name": "asset.bin", "url": u, "digest": digest}}})
+}
+
+// seedAsset writes an existing asset.bin into dir and returns its path.
+func seedAsset(t *testing.T, dir string, body []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, "asset.bin")
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	return path
+}
+
+// assertUnchanged fails unless the file at path still holds body.
+func assertUnchanged(t *testing.T, path string, body []byte) {
+	t.Helper()
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(body) {
+		t.Errorf("existing file = %q, %v, want %q", got, err, body)
+	}
+}
+
+// ghrelCancelWriter cancels the operation from inside a notice write.
+type ghrelCancelWriter struct{ cancel context.CancelFunc }
+
+func (w ghrelCancelWriter) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+// ghrelFailWriter fails every write.
+type ghrelFailWriter struct{}
+
+func (ghrelFailWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+// TestFetchGitHubReleaseAssetOrigin checks that an asset URL off the API origin or
+// with credentials fails before any asset request and never falls back.
+func TestFetchGitHubReleaseAssetOrigin(t *testing.T) {
+	foreign, foreignHits := assetServer(t, []byte("foreign"), http.NotFound)
+	for _, raw := range []string{foreign.URL + "/asset", "/asset", "blob:asset",
+		"http://user@HOST/asset"} { // DevSkim: ignore DS137138
+		srv, hits := assetServer(t, []byte("new"), func(w http.ResponseWriter,
+			r *http.Request) {
+			writeAsset(w, strings.ReplaceAll(raw, "HOST", r.Host), "")
+		})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "API origin") ||
+			strings.Contains(err.Error(), "://") || path != "" {
+			t.Errorf("url %q: path %q, err %v", raw, path, err)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Errorf("url %q: asset requests = %d", raw, got)
+		}
+		assertUnchanged(t, old, []byte("old"))
+	}
+	if got := foreignHits.Load(); got != 0 {
+		t.Errorf("foreign server got %d requests", got)
+	}
+}
+
+// TestFetchGitHubReleaseInvalidAssetName checks that an asset name that is not a
+// single path segment fails before mkdir, requests and fallback.
+func TestFetchGitHubReleaseInvalidAssetName(t *testing.T) {
+	calls := 0
+	h := &http.Client{Transport: testRoundTrip(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+	})}
+	missing := filepath.Join(t.TempDir(), "new")
+	for _, name := range []string{".", "..", "a/b", "../x", "/abs", "a\x00b", "a\nb",
+		"\xff", "..\\x", "a\\b"} {
+		path, err := FetchGitHubRelease(context.Background(), FetchOptions{
+			Repo: "o/r", AssetName: name, DestDir: missing, HTTPClient: h,
+			FallbackToExisting: true, Stderr: io.Discard,
+		})
+		if err == nil || !strings.Contains(err.Error(), "asset name") || path != "" {
+			t.Errorf("name %q: path %q, err %v", name, path, err)
+		}
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) || calls != 0 {
+		t.Errorf("stat = %v, requests = %d", err, calls)
+	}
+}
+
+// TestFetchReleaseExplicitEmptyTag checks that WithFetchTag("") fails before mkdir,
+// requests and fallback.
+func TestFetchReleaseExplicitEmptyTag(t *testing.T) {
+	calls := 0
+	h := &http.Client{Transport: testRoundTrip(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+	})}
+	c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+		WithGitHubHTTPClient(h), WithGitHubStderr(io.Discard))
+	if err != nil {
+		t.Fatalf("NewGitHubClient: %v", err)
+	}
+	dir := t.TempDir()
+	seedAsset(t, dir, []byte("old"))
+	missing := filepath.Join(dir, "new")
+	for _, dest := range []string{missing, dir} {
+		path, err := c.FetchRelease(context.Background(), WithFetchTag(""),
+			WithFetchAsset("asset.bin"), WithFetchDestDir(dest), WithFetchFallback(true))
+		if err == nil || !strings.Contains(err.Error(), "invalid tag") || path != "" {
+			t.Errorf("dest %q: path %q, err %v", dest, path, err)
+		}
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) || calls != 0 {
+		t.Errorf("stat = %v, requests = %d", err, calls)
+	}
+}
+
+// TestFetchGitHubReleaseRelativeDestDir checks that a relative DestDir gives an
+// absolute path under the working directory.
+func TestFetchGitHubReleaseRelativeDestDir(t *testing.T) {
+	payload := []byte("relative")
+	srv, _ := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+		writeRelease(w, r, "asset.bin", "")
+	})
+	opts := lookupOptions(t, srv)
+	wd := t.TempDir()
+	t.Chdir(wd)
+	opts.DestDir = "bin"
+	path, err := FetchGitHubRelease(context.Background(), opts)
+	physical, evalErr := filepath.EvalSymlinks(wd)
+	want := filepath.Join(physical, "bin", "asset.bin")
+	if evalErr != nil || err != nil || path != want {
+		t.Fatalf("path %q, err %v, eval err %v, want %q", path, err, evalErr, want)
+	}
+	assertUnchanged(t, path, payload)
+}
+
+// TestFetchGitHubReleaseSymlinkedWorkDir checks that ".." in DestDir is resolved as
+// by the system: after the real working directory entered through a symlink and
+// after a symlink inside DestDir.
+//
+// A symlink after the last ".." stays in the path.
+func TestFetchGitHubReleaseSymlinkedWorkDir(t *testing.T) {
+	payload := []byte("physical")
+	srv, _ := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+		writeRelease(w, r, "asset.bin", "")
+	})
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval temp dir: %v", err)
+	}
+	physical := filepath.Join(root, "data", "run")
+	link := filepath.Join(root, "ci", "job")
+	for _, dir := range []string{physical, filepath.Dir(link)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+	if err := os.Symlink(physical, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	t.Chdir(link)
+	// A shell keeps the logical path in PWD, which os.Getwd would return.
+	t.Setenv("PWD", link)
+	// sdk leads to another tree, so ".." after it leaves that tree.
+	other := filepath.Join(root, "opt", "v1")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	sdk := filepath.Join(root, "data", "sdk")
+	if err := os.Symlink(other, sdk); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	// Literal paths: filepath.Join would drop "sdk/.." itself.
+	for _, tc := range []struct{ dir, want string }{
+		{"../bin", filepath.Join(root, "data", "bin")},
+		{"../sdk/../rel", filepath.Join(root, "opt", "rel")},
+		{sdk + "/../abs", filepath.Join(root, "opt", "abs")},
+		{"../sdk", sdk},
+		{sdk, sdk},
+		{"../sdk/./kept/", filepath.Join(sdk, "kept")},
+	} {
+		opts := lookupOptions(t, srv)
+		opts.DestDir = tc.dir
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if want := filepath.Join(tc.want, "asset.bin"); err != nil || path != want {
+			t.Errorf("%s: path %q, err %v, want %q", tc.dir, path, err, want)
+			continue
+		}
+		assertUnchanged(t, path, payload)
+	}
+	for _, logical := range []string{filepath.Join(root, "ci", "bin"),
+		filepath.Join(root, "data", "rel"), filepath.Join(root, "data", "abs")} {
+		if _, err := os.Lstat(logical); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("lexical target %s: %v, want not exist", logical, err)
+		}
+	}
+	// A directory before ".." that vanished after MkdirAll cannot be resolved.
+	orig := fetchMkdirAll
+	fetchMkdirAll = func(string, os.FileMode) error { return nil }
+	t.Cleanup(func() { fetchMkdirAll = orig })
+	opts := lookupOptions(t, srv)
+	opts.DestDir = filepath.Join(root, "missing") + "/../bin"
+	if path, err := FetchGitHubRelease(context.Background(), opts); err == nil ||
+		!strings.Contains(err.Error(), "resolve") || path != "" {
+		t.Errorf("missing dir: path %q, err %v, want resolve error", path, err)
+	}
+}
+
+// TestFetchGitHubReleaseRegularFileOnly checks that only a regular file at the
+// destination is reused or kept: a final symlink is replaced by the download, and a
+// FIFO or a symlink is no fallback.
+func TestFetchGitHubReleaseRegularFileOnly(t *testing.T) {
+	payload := []byte("fresh")
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	t.Run("final symlink is replaced", func(t *testing.T) {
+		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+			writeRelease(w, r, "asset.bin", digest)
+		})
+		opts := lookupOptions(t, srv)
+		target := filepath.Join(t.TempDir(), "target")
+		if err := os.WriteFile(target, payload, 0o644); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+		dest := filepath.Join(opts.DestDir, "asset.bin")
+		if err := os.Symlink(target, dest); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		var stdout bytes.Buffer
+		opts.Stdout = &stdout
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if err != nil || path != dest || hits.Load() != 1 || stdout.Len() != 0 {
+			t.Fatalf("path %q, err %v, asset requests %d, stdout %q", path, err,
+				hits.Load(), stdout.String())
+		}
+		if info, err := os.Lstat(dest); err != nil || !info.Mode().IsRegular() {
+			t.Errorf("dest after download: %v, %v", info, err)
+		}
+		assertUnchanged(t, target, payload)
+	})
+	t.Run("no fallback to special files", func(t *testing.T) {
+		srv, _ := assetServer(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "gone", http.StatusNotFound)
+		})
+		for _, kind := range []string{"fifo", "symlink"} {
+			opts := lookupOptions(t, srv)
+			opts.FallbackToExisting = true
+			dest := filepath.Join(opts.DestDir, "asset.bin")
+			var err error
+			if kind == "fifo" {
+				err = unix.Mkfifo(dest, 0o644)
+			} else {
+				err = os.Symlink(seedAsset(t, t.TempDir(), []byte("old")), dest)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", kind, err)
+			}
+			path, err := FetchGitHubRelease(context.Background(), opts)
+			if err == nil || !strings.Contains(err.Error(), "GitHub API 404") || path != "" {
+				t.Errorf("%s: path %q, err %v, want the lookup error", kind, path, err)
+			}
+		}
+	})
+}
+
+// TestFetchGitHubReleaseSkipVerify checks that SkipVerify downloads even over a
+// matching local file and ignores a wrong or malformed digest.
+func TestFetchGitHubReleaseSkipVerify(t *testing.T) {
+	payload := []byte("unverified")
+	sum := sha256.Sum256(payload)
+	for _, digest := range []string{"sha256:" + hex.EncodeToString(sum[:]),
+		"sha256:" + strings.Repeat("0", 64), "broken"} {
+		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+			writeRelease(w, r, "asset.bin", digest)
+		})
+		opts := lookupOptions(t, srv)
+		opts.SkipVerify = true
+		var stdout bytes.Buffer
+		opts.Stdout = &stdout
+		old := seedAsset(t, opts.DestDir, payload)
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if err != nil || path != old || hits.Load() != 1 || stdout.Len() != 0 {
+			t.Errorf("digest %q: path %q, err %v, asset requests %d, stdout %q",
+				digest, path, err, hits.Load(), stdout.String())
+		}
+	}
+}
+
+// TestFetchGitHubReleaseInvalidDigest checks that a nonempty digest other than
+// "sha256:" with 64 hex digits fails before the asset request and never falls back.
+func TestFetchGitHubReleaseInvalidDigest(t *testing.T) {
+	hex64 := strings.Repeat("ab", 32)
+	for _, digest := range []string{"sha256:", "sha256:abc", "sha512:" + hex64, hex64,
+		"sha256:" + strings.Repeat("x", 64), "sha3-256:" + hex64,
+		"sha256:" + hex64 + "0"} {
+		srv, hits := assetServer(t, []byte("new"), func(w http.ResponseWriter,
+			r *http.Request) {
+			writeRelease(w, r, "asset.bin", digest)
+		})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "digest") || path != "" {
+			t.Errorf("digest %q: path %q, err %v", digest, path, err)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Errorf("digest %q: asset requests = %d", digest, got)
+		}
+		assertUnchanged(t, old, []byte("old"))
+	}
+}
+
+// TestFetchGitHubReleaseUppercaseDigest checks that the hex case of the digest
+// matters neither for the download nor for reusing the local file.
+func TestFetchGitHubReleaseUppercaseDigest(t *testing.T) {
+	payload := []byte("upper")
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + strings.ToUpper(hex.EncodeToString(sum[:]))
+	srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+		writeRelease(w, r, "asset.bin", digest)
+	})
+	opts := lookupOptions(t, srv)
+	if path, err := FetchGitHubRelease(context.Background(), opts); err != nil ||
+		hits.Load() != 1 {
+		t.Fatalf("download: path %q, err %v, asset requests %d", path, err, hits.Load())
+	}
+	var stdout bytes.Buffer
+	opts.Stdout = &stdout
+	if _, err := FetchGitHubRelease(context.Background(), opts); err != nil ||
+		hits.Load() != 1 || !strings.Contains(stdout.String(), "up to date") {
+		t.Errorf("reuse: err %v, asset requests %d, stdout %q", err, hits.Load(),
+			stdout.String())
+	}
+}
+
+// TestFetchGitHubReleaseCancellation checks that a canceled context fails even when
+// an existing file could be reused or kept as a fallback.
+func TestFetchGitHubReleaseCancellation(t *testing.T) {
+	payload := []byte("fresh")
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	check := func(t *testing.T, path string, err error) {
+		t.Helper()
+		if !errors.Is(err, context.Canceled) || path != "" {
+			t.Errorf("path %q, err %v, want cancellation", path, err)
+		}
+	}
+	t.Run("before start", func(t *testing.T) {
+		srv, lookups := lookupServer(t, payload, func(w http.ResponseWriter,
+			r *http.Request) {
+			writeRelease(w, r, "asset.bin", digest)
+		})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		old := seedAsset(t, opts.DestDir, payload)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		path, err := FetchGitHubRelease(ctx, opts)
+		check(t, path, err)
+		if got := lookups.Load(); got != 0 {
+			t.Errorf("lookups = %d, want 0", got)
+		}
+		assertUnchanged(t, old, payload)
+	})
+	t.Run("during mkdir", func(t *testing.T) {
+		for _, mkdirErr := range []error{nil, errors.New("mkdir failed")} {
+			ctx, cancel := context.WithCancel(context.Background())
+			orig := fetchMkdirAll
+			fetchMkdirAll = func(path string, mode os.FileMode) error {
+				cancel()
+				if mkdirErr != nil {
+					return mkdirErr
+				}
+				return orig(path, mode)
+			}
+			srv, lookups := lookupServer(t, payload, func(w http.ResponseWriter,
+				r *http.Request) {
+				writeRelease(w, r, "asset.bin", digest)
+			})
+			opts := lookupOptions(t, srv)
+			opts.FallbackToExisting = true
+			old := seedAsset(t, opts.DestDir, payload)
+			path, err := FetchGitHubRelease(ctx, opts)
+			fetchMkdirAll = orig
+			check(t, path, err)
+			if got := lookups.Load(); got != 0 {
+				t.Errorf("mkdir error %v: lookups = %d, want 0", mkdirErr, got)
+			}
+			assertUnchanged(t, old, payload)
+		}
+	})
+	t.Run("during lookup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, _ := lookupServer(t, payload, func(w http.ResponseWriter, _ *http.Request) {
+			cancel()
+			http.Error(w, "boom", http.StatusInternalServerError)
+		})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		path, err := FetchGitHubRelease(ctx, opts)
+		check(t, path, err)
+		assertUnchanged(t, old, []byte("old"))
+	})
+	t.Run("during lookup backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, _ := lookupServer(t, payload, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		// The retry log line cancels before the wait, after a complete 500.
+		opts.Stderr = ghrelCancelWriter{cancel}
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		path, err := FetchGitHubRelease(ctx, opts)
+		check(t, path, err)
+		if err == nil || !strings.Contains(err.Error(), "fetch release metadata") ||
+			!strings.Contains(err.Error(), "last error") {
+			t.Errorf("err %v, want lookup context and last error", err)
+		}
+		assertUnchanged(t, old, []byte("old"))
+	})
+	t.Run("during lookup without retry", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, _ := lookupServer(t, payload, func(http.ResponseWriter, *http.Request) {})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		// The transport answers 404 itself, so the error does not wrap the cause.
+		opts.HTTPClient = &http.Client{Transport: testRoundTrip(
+			func(r *http.Request) (*http.Response, error) {
+				cancel()
+				return &http.Response{StatusCode: http.StatusNotFound,
+					Header: http.Header{}, Request: r,
+					Body: io.NopCloser(strings.NewReader("gone"))}, nil
+			})}
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		path, err := FetchGitHubRelease(ctx, opts)
+		check(t, path, err)
+		if err == nil || !strings.Contains(err.Error(), "GitHub API 404") {
+			t.Errorf("err %v, want the lookup error kept", err)
+		}
+		assertUnchanged(t, old, []byte("old"))
+	})
+	t.Run("no local step after cancel", func(t *testing.T) {
+		var stats atomic.Int32
+		orig := fetchLstat
+		fetchLstat = func(name string) (os.FileInfo, error) {
+			stats.Add(1)
+			return orig(name)
+		}
+		t.Cleanup(func() { fetchLstat = orig })
+		sum := sha256.Sum256(payload)
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		for _, tc := range []struct {
+			name   string
+			failed bool
+			digest string
+		}{
+			{"failed lookup", true, ""},
+			{"answer with digest", false, digest},
+			{"answer without digest", false, ""},
+		} {
+			ctx, cancel := context.WithCancel(context.Background())
+			// The transport answers itself and cancels before the body is read, so
+			// the server only provides the API origin.
+			srv, _ := lookupServer(t, payload, nil)
+			opts := lookupOptions(t, srv)
+			opts.FallbackToExisting = true
+			opts.HTTPClient = &http.Client{Transport: testRoundTrip(
+				func(r *http.Request) (*http.Response, error) {
+					cancel()
+					if tc.failed {
+						return nil, errors.New("connection reset")
+					}
+					body, _ := json.Marshal(map[string]any{"tag_name": "v1",
+						"assets": []map[string]any{{"name": "asset.bin",
+							"url": srv.URL + "/asset", "digest": tc.digest}}})
+					return &http.Response{StatusCode: http.StatusOK, Request: r,
+						Header: http.Header{"Content-Type": {"application/json"}},
+						Body:   io.NopCloser(bytes.NewReader(body))}, nil
+				})}
+			old := seedAsset(t, opts.DestDir, payload)
+			part := filepath.Join(opts.DestDir, ".asset.bin.part")
+			if err := os.WriteFile(part, []byte("part"), 0o644); err != nil {
+				t.Fatalf("seed part: %v", err)
+			}
+			stats.Store(0)
+			path, err := FetchGitHubRelease(ctx, opts)
+			cancel()
+			if !errors.Is(err, context.Canceled) || path != "" || stats.Load() != 0 {
+				t.Errorf("%s: path %q, err %v, Lstat calls %d", tc.name, path, err,
+					stats.Load())
+			}
+			assertUnchanged(t, old, payload)
+			assertUnchanged(t, part, []byte("part"))
+		}
+	})
+	t.Run("during download", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+			r *http.Request) {
+			if r.URL.Path == "/asset" {
+				cancel()
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			writeRelease(w, r, "asset.bin", "")
+		}))
+		t.Cleanup(srv.Close)
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		path, err := FetchGitHubRelease(ctx, opts)
+		check(t, path, err)
+		assertUnchanged(t, old, []byte("old"))
+	})
+	t.Run("after selection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		body := `{"tag_name":"v1","assets":[{"name":"asset.bin","url":"",` +
+			`"digest":"sha256:abc"}]}`
+		h := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response,
+			error) {
+			cancel()
+			return &http.Response{StatusCode: http.StatusOK, Request: r,
+				Header: http.Header{"Content-Type": {"application/json"}},
+				Body:   io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		dir := t.TempDir()
+		old := seedAsset(t, dir, []byte("old"))
+		path, err := FetchGitHubRelease(ctx, FetchOptions{
+			Repo: "o/r", AssetName: "asset.bin", DestDir: dir, HTTPClient: h,
+			FallbackToExisting: true, NoProgressBar: true, Stderr: io.Discard,
+			BackoffOptions: BackoffOptions{MaxRetriesTime: -1},
+		})
+		check(t, path, err)
+		assertUnchanged(t, old, []byte("old"))
+	})
+	t.Run("notice writer", func(t *testing.T) {
+		for _, skip := range []bool{true, false} {
+			ctx, cancel := context.WithCancel(context.Background())
+			srv, _ := lookupServer(t, payload, func(w http.ResponseWriter,
+				r *http.Request) {
+				if !skip {
+					http.Error(w, "gone", http.StatusNotFound)
+					return
+				}
+				writeRelease(w, r, "asset.bin", digest)
+			})
+			opts := lookupOptions(t, srv)
+			opts.FallbackToExisting = true
+			opts.Stdout = ghrelCancelWriter{cancel: cancel}
+			opts.Stderr = ghrelCancelWriter{cancel: cancel}
+			old := seedAsset(t, opts.DestDir, payload)
+			path, err := FetchGitHubRelease(ctx, opts)
+			check(t, path, err)
+			assertUnchanged(t, old, payload)
+			cancel()
+		}
+	})
+}
+
+// TestFetchGitHubReleaseStalePartial checks that without a digest to verify, a
+// partial file of an earlier run is removed instead of resumed with Range.
+func TestFetchGitHubReleaseStalePartial(t *testing.T) {
+	payload := []byte("fresh payload")
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	for _, skip := range []bool{false, true} {
+		var ranges atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+			r *http.Request) {
+			if r.URL.Path != "/asset" {
+				if skip {
+					writeRelease(w, r, "asset.bin", digest)
+				} else {
+					writeRelease(w, r, "asset.bin", "")
+				}
+				return
+			}
+			// Honor Range like GitHub does, so a resumed stale prefix would stay.
+			var from int
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &from); err == nil &&
+				from < len(payload) {
+				ranges.Add(1)
+				w.Header().Set("Content-Range",
+					fmt.Sprintf("bytes %d-%d/%d", from, len(payload)-1, len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[from:])
+				return
+			}
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(srv.Close)
+		opts := lookupOptions(t, srv)
+		opts.SkipVerify = skip
+		part := filepath.Join(opts.DestDir, ".asset.bin.part")
+		if err := os.WriteFile(part, []byte("STALE"), 0o644); err != nil {
+			t.Fatalf("seed part: %v", err)
+		}
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if err != nil || ranges.Load() != 0 {
+			t.Fatalf("skip %v: path %q, err %v, range requests %d", skip, path, err,
+				ranges.Load())
+		}
+		assertUnchanged(t, path, payload)
+	}
+	t.Run("missing partial is not removed", func(t *testing.T) {
+		// A read-only directory refuses even the removal of a missing file.
+		removals := 0
+		orig := fetchRemove
+		fetchRemove = func(string) error {
+			removals++
+			return errors.New("read-only file system")
+		}
+		t.Cleanup(func() { fetchRemove = orig })
+		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+			writeRelease(w, r, "asset.bin", "")
+		})
+		path, err := FetchGitHubRelease(context.Background(), lookupOptions(t, srv))
+		if err != nil || removals != 0 || hits.Load() != 1 {
+			t.Fatalf("path %q, err %v, removals %d, asset requests %d", path, err,
+				removals, hits.Load())
+		}
+		assertUnchanged(t, path, payload)
+	})
+	t.Run("digest keeps partial", func(t *testing.T) {
+		var ranges atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+			r *http.Request) {
+			if r.URL.Path != "/asset" {
+				writeRelease(w, r, "asset.bin", digest)
+				return
+			}
+			var from int
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &from); err == nil &&
+				from < len(payload) {
+				ranges.Add(1)
+				w.Header().Set("Content-Range",
+					fmt.Sprintf("bytes %d-%d/%d", from, len(payload)-1, len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[from:])
+				return
+			}
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(srv.Close)
+		opts := lookupOptions(t, srv)
+		part := filepath.Join(opts.DestDir, ".asset.bin.part")
+		if err := os.WriteFile(part, payload[:5], 0o644); err != nil {
+			t.Fatalf("seed part: %v", err)
+		}
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if err != nil || ranges.Load() != 1 {
+			t.Fatalf("path %q, err %v, range requests %d", path, err, ranges.Load())
+		}
+		assertUnchanged(t, path, payload)
+	})
+	t.Run("partial lookup fails", func(t *testing.T) {
+		orig := fetchLstat
+		fetchLstat = func(name string) (os.FileInfo, error) {
+			if strings.HasSuffix(name, ".part") {
+				return nil, errors.New("input/output error")
+			}
+			return orig(name)
+		}
+		t.Cleanup(func() { fetchLstat = orig })
+		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+			writeRelease(w, r, "asset.bin", "")
+		})
+		path, err := FetchGitHubRelease(context.Background(), lookupOptions(t, srv))
+		if err == nil || !strings.Contains(err.Error(), "stale partial") || path != "" ||
+			hits.Load() != 0 {
+			t.Errorf("path %q, err %v, asset requests %d", path, err, hits.Load())
+		}
+	})
+	t.Run("cancel during partial lookup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		origStat, origRemove := fetchLstat, fetchRemove
+		fetchLstat = func(name string) (os.FileInfo, error) {
+			if strings.HasSuffix(name, ".part") {
+				cancel()
+			}
+			return origStat(name)
+		}
+		removals := 0
+		fetchRemove = func(name string) error {
+			removals++
+			return origRemove(name)
+		}
+		t.Cleanup(func() { fetchLstat, fetchRemove = origStat, origRemove })
+		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+			writeRelease(w, r, "asset.bin", "")
+		})
+		opts := lookupOptions(t, srv)
+		part := filepath.Join(opts.DestDir, ".asset.bin.part")
+		if err := os.WriteFile(part, []byte("STALE"), 0o644); err != nil {
+			t.Fatalf("seed part: %v", err)
+		}
+		path, err := FetchGitHubRelease(ctx, opts)
+		if !errors.Is(err, context.Canceled) || path != "" || removals != 0 ||
+			hits.Load() != 0 {
+			t.Errorf("path %q, err %v, removals %d, asset requests %d", path, err,
+				removals, hits.Load())
+		}
+		assertUnchanged(t, part, []byte("STALE"))
+	})
+	t.Run("removal fails", func(t *testing.T) {
+		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+			writeRelease(w, r, "asset.bin", "")
+		})
+		opts := lookupOptions(t, srv)
+		part := filepath.Join(opts.DestDir, ".asset.bin.part")
+		if err := os.MkdirAll(filepath.Join(part, "keep"), 0o755); err != nil {
+			t.Fatalf("seed part dir: %v", err)
+		}
+		path, err := FetchGitHubRelease(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "stale partial") || path != "" ||
+			hits.Load() != 0 {
+			t.Errorf("path %q, err %v, asset requests %d", path, err, hits.Load())
+		}
+	})
+}
+
+// TestFetchGitHubReleaseNoticeWriteErrors checks that failing notice writers change
+// the result of neither a skip nor a fallback.
+func TestFetchGitHubReleaseNoticeWriteErrors(t *testing.T) {
+	payload := []byte("cached")
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	for _, skip := range []bool{true, false} {
+		srv, _ := lookupServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
+			if !skip {
+				http.Error(w, "gone", http.StatusNotFound)
+				return
+			}
+			writeRelease(w, r, "asset.bin", digest)
+		})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		opts.Stdout = ghrelFailWriter{}
+		opts.Stderr = ghrelFailWriter{}
+		old := seedAsset(t, opts.DestDir, payload)
+		if path, err := FetchGitHubRelease(context.Background(), opts); err != nil ||
+			path != old {
+			t.Errorf("skip %v: path %q, err %v, want %q", skip, path, err, old)
+		}
 	}
 }
