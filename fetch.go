@@ -1,6 +1,7 @@
 // Package ci is documented in doc.go.
 // cspell:ignore badurl copyerr defaultdest isdir alives noprogress
 // cspell:ignore rawhex stallsig syncfail unparseable
+// cspell:ignore geteuid nlink nofollow
 package ci
 
 import (
@@ -11,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -24,32 +27,40 @@ import (
 // and output sinks. Higher-level helpers such as FetchGitHubRelease build a
 // DownloadOptions from their own configuration.
 type DownloadOptions struct {
-	// Name labels the transfer in progress bars, temp files and log lines.
-	// When empty it falls back to the destination base name.
+	// Name labels the transfer in progress bars and log lines. When empty it
+	// falls back to the destination base name.
 	Name string
 	// FileMode is applied to the downloaded file. Defaults to 0o755.
 	FileMode os.FileMode
-	// WantDigest is the expected lowercase hex sha256 of the payload. When
-	// non-empty the downloaded file is verified and a mismatch causes an
-	// error.
+	// WantDigest is the expected sha256 of the payload as 64 hex digits in any
+	// case. When non-empty the downloaded file is verified and a mismatch causes
+	// an error. Any other form is an error before the first request.
 	WantDigest string
 	// SetHeaders decorates the download request before it is sent. It may be
-	// nil. Used to inject authentication or Accept headers.
+	// nil. Used to inject authentication or Accept headers. A Range header it
+	// sets is removed, since resuming belongs to the download itself.
+	//
+	// The default client drops Authorization and Proxy-Authorization once a
+	// redirect changes origin, as described at NewHTTPClient. A custom HTTPClient
+	// with its own CheckRedirect decides that itself.
 	SetHeaders func(*http.Request)
 	// ConnectTimeout limits the TCP connect, TLS handshake and response. Zero
-	// keeps the default of 11 seconds.
+	// keeps the default of 11 seconds; a negative value is an error.
 	ConnectTimeout time.Duration
-	// StallTimeout aborts the transfer if less than StallLimit bytes have
-	// been received during that window. Zero keeps the default of 30
-	// seconds. Set to a negative value to disable the watchdog.
+	// StallTimeout aborts the transfer if less than StallLimit bytes of the
+	// response body have been received during that window. Zero keeps the
+	// default of 30 seconds. Set to a negative value to disable the watchdog.
 	StallTimeout time.Duration
 	// StallLimit is the minimum acceptable throughput in bytes per
-	// StallTimeout window. Zero keeps the default of 1 byte.
+	// StallTimeout window. Zero keeps the default of 1 byte; a negative value
+	// is an error.
 	StallLimit int64
 	// BackoffOptions carries the retry/backoff schedule knobs shared with
 	// RetryOptions and FetchOptions.
 	BackoffOptions
-	// HTTPClient overrides the default *http.Client.
+	// HTTPClient overrides the default *http.Client. Its own CheckRedirect then
+	// decides whether the headers of SetHeaders, credentials included, follow a
+	// redirect to another origin.
 	HTTPClient *http.Client
 	// NoProgressBar disables the curl-like progress bar. By default the
 	// progress bar is drawn on Stderr regardless of whether it is a TTY.
@@ -143,20 +154,38 @@ type tempFile interface {
 	Close() error
 }
 
-// osOpenPart is called to open the deterministic partial-download file. When
-// truncate is true the file is created or truncated to zero (a fresh download
-// or a server that ignored the Range request); otherwise it is opened for
-// append so a retry continues from the already downloaded prefix. Overridden
-// in tests to inject a tempFile that returns errors on Sync or Close.
+// osOpenPart opens the private partial-download file: with truncate a new file
+// replaces whatever name holds, a link included; otherwise the checked file is
+// opened for append. Tests override it to inject Sync or Close errors.
 var osOpenPart = func(name string, truncate bool) (tempFile, error) {
-	flag := os.O_WRONLY | os.O_CREATE
 	if truncate {
-		flag |= os.O_TRUNC
-	} else {
-		flag |= os.O_APPEND
+		if err := dropPart(name); err != nil {
+			return nil, err
+		}
+		return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	}
-	return os.OpenFile(name, flag, 0o644)
+	// A file left by an older version may be readable by others.
+	if err := chmodPart(name, 0o600); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(name, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
 }
+
+// chmodPart sets the mode of the partial file through a descriptor that refuses a
+// symlink, so a link swapped in at its path never lends the mode to its target.
+func chmodPart(part string, mode os.FileMode) error {
+	f, err := os.OpenFile(part, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	err = f.Chmod(mode)
+	_ = f.Close()
+	return err
+}
+
+// geteuid is the owner a resumable partial file must have. Tests override it to
+// stand in for a file of another user without root.
+var geteuid = os.Geteuid
 
 // applyDownloadDefaults fills the zero-value fields of opts with their
 // documented defaults. It is safe to call more than once.
@@ -190,6 +219,26 @@ func applyDownloadDefaults(opts *DownloadOptions) {
 // progress bar used for GitHub release assets. The parent directory of dest
 // must already exist. It returns dest on success. An HTTP error status gives an
 // error that quotes up to 8192 bytes of the response body.
+//
+// The partial file .<dest base name>.part next to dest stays private to the
+// owner and gets FileMode just before the rename, after the digest check when
+// WantDigest is set. One left by an older version may be readable by others
+// until an attempt resumes or replaces it. Without WantDigest a partial file of
+// an earlier call is discarded: nothing proves it matches the server file.
+//
+// A 206 reply must start at the partial file size and run to the end of the file.
+// A 416 reply naming the partial file size publishes that file; any other 416
+// discards it.
+//
+// An invalid URL, digest or option fails before any request. A digest mismatch of
+// a file downloaded from the first byte is not retried; after a resume or a 416
+// reply the download starts over.
+//
+// Error texts omit the user info, query and fragment of the URL, which may carry
+// credentials; the quoted body is the server's own. A cancellation seen before
+// the rename returns the context error and keeps the partial file unless the
+// attempt already found it unusable: a digest mismatch, or a 206 or 416 reply
+// that does not fit it.
 func FetchURL(ctx context.Context, url, dest string, opts DownloadOptions) (string,
 	error) {
 	if url == "" {
@@ -211,33 +260,107 @@ func FetchURL(ctx context.Context, url, dest string, opts DownloadOptions) (stri
 func downloadWithRetry(
 	ctx context.Context, opts *DownloadOptions, url, dest string,
 ) error {
+	if err := checkDownload(opts, url, dest); err != nil {
+		return err
+	}
 	// Compute the deterministic partial-file path once, outside the retry
 	// loop, so every attempt works on the same file and a retry can resume
 	// from the bytes an earlier attempt already downloaded. Retry only sees
 	// the closure, so the path must be fixed here rather than in downloadOnce.
 	part := partPath(opts, dest)
+	// Without a digest nothing proves that a partial file of an earlier call
+	// matches the server file. Retry checks ctx before the first attempt, so a
+	// canceled call leaves that file alone.
+	stale := opts.WantDigest == ""
 	return retry(ctx, opts, "download", func(ctx context.Context) error {
-		return downloadOnce(ctx, opts, url, dest, part)
+		var err error
+		switch {
+		case stale:
+			err = dropPart(part)
+			stale = err != nil
+		case partialSize(part) == 0:
+			// What cannot be resumed is replaced anyway; a name that cannot be
+			// removed fails here, before any request.
+			err = dropPart(part)
+		}
+		if err == nil {
+			err = downloadOnce(ctx, opts, url, dest, part)
+		}
+		// Retry returns a stop or the failure of the last attempt before it
+		// looks at ctx, so a cancellation seen by the end of the attempt must
+		// reach the caller in place of whatever failed.
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
 	})
 }
 
-// partPath returns the deterministic partial-download file path next to dest.
-// It is stable across retry attempts so a resumed download reuses the bytes
-// already fetched by an earlier attempt.
-func partPath(opts *DownloadOptions, dest string) string {
-	name := opts.Name
-	if name == "" {
-		name = filepath.Base(dest)
+// checkDownload rejects before any request the input that no retry can fix and
+// lowers the case of the digest to match sha256File.
+func checkDownload(opts *DownloadOptions, rawURL, dest string) error {
+	if rawURL == "" {
+		return errors.New("empty download URL")
 	}
-	return filepath.Join(filepath.Dir(dest), "."+name+".part")
+	// The parse error quotes the URL, which may carry credentials.
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" || !validPort(u.Port()) {
+		return errors.New("invalid download URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("unsupported download URL scheme %q", u.Scheme)
+	}
+	base := filepath.Base(dest)
+	// A trailing separator names a directory, whatever Base makes of it.
+	if base == "." || base == ".." ||
+		strings.HasSuffix(dest, string(filepath.Separator)) {
+		return fmt.Errorf("download destination %q names no file", dest)
+	}
+	if opts.WantDigest != "" {
+		digest, err := hex.DecodeString(opts.WantDigest)
+		if err != nil || len(digest) != sha256.Size {
+			return errors.New("invalid sha256 digest: want 64 hex digits")
+		}
+		opts.WantDigest = hex.EncodeToString(digest)
+	}
+	if opts.ConnectTimeout < 0 {
+		return fmt.Errorf("negative ConnectTimeout %s", opts.ConnectTimeout)
+	}
+	if opts.StallLimit < 0 {
+		return fmt.Errorf("negative StallLimit %d", opts.StallLimit)
+	}
+	return nil
+}
+
+// validPort accepts no port or one of 0-65535; url.Parse takes any digits.
+func validPort(port string) bool {
+	_, err := strconv.ParseUint(port, 10, 16)
+	return port == "" || err == nil
+}
+
+// partPath returns the deterministic partial-download file path next to dest.
+// It derives from dest alone: two destinations never share it, and Name, a mere
+// label, cannot move it to another directory. The directory part of dest stays
+// as written: after a symlink ".." leads where the kernel puts dest, not where a
+// cleaned path points. The options are ignored; the parameter stays for the
+// callers that pass them.
+func partPath(_ *DownloadOptions, dest string) string {
+	base := filepath.Base(dest)
+	return dest[:len(dest)-len(base)] + "." + base + ".part"
+}
+
+// dropPart removes the partial file; a missing one is already gone.
+func dropPart(part string) error {
+	// Unlink, unlike os.Remove, leaves a directory of that name alone.
+	if err := syscall.Unlink(part); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove partial file: %w", err)
+	}
+	return nil
 }
 
 func downloadOnce(
 	ctx context.Context, opts *DownloadOptions, url, dest, part string,
 ) (retErr error) {
-	if url == "" {
-		return errors.New("empty download URL")
-	}
 	dlCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stalled := &atomic.Bool{}
@@ -258,37 +381,73 @@ func downloadOnce(
 	existing := partialSize(part)
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	if opts.SetHeaders != nil {
 		opts.SetHeaders(req)
+	}
+	// A Range of the caller would publish a slice as the whole file. SetHeaders
+	// may write keys in any case straight into the map.
+	for key := range req.Header {
+		if strings.EqualFold(key, "Range") {
+			delete(req.Header, key)
+		}
 	}
 	if existing > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existing))
 	}
 	resp, err := opts.HTTPClient.Do(req)
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		// The partial file is already at least as long as the target (usually
-		// a leftover from a completed or corrupted attempt). Drop it so the
-		// next attempt starts clean.
-		_ = os.Remove(part)
-		return fmt.Errorf("GET %s: %s", url, resp.Status)
+		// A failure between the copy and the rename leaves a complete partial
+		// file; the server then reports its own size. Anything else is dropped
+		// so the next attempt starts clean.
+		size, ok := unsatisfiedSize(resp.Header.Get("Content-Range"))
+		if !ok || existing == 0 || size != existing {
+			if err := dropPart(part); err != nil {
+				return err
+			}
+			return fmt.Errorf("HTTP %s", resp.Status)
+		}
+		if err := syncPart(part); err != nil {
+			return err
+		}
+		bar.SetTotal(existing)
+		bar.AddBytes(existing)
+		return publish(ctx, opts, part, dest, true)
 	}
+	var counter atomic.Int64
+	src := &countingReader{r: resp.Body, onRead: func(n int64) {
+		counter.Add(n)
+	}}
+	// The watchdog covers only body reads, an error body included, so slow
+	// file operations around them cannot look like a stall.
 	if resp.StatusCode != http.StatusOK &&
 		resp.StatusCode != http.StatusPartialContent {
-		body, _ := errorBody(resp.Body)
-		return fmt.Errorf(
-			"GET %s: %s: %s", url, resp.Status, body,
-		)
+		stopWatch := startWatchdog(dlCtx, cancel, stalled, &counter, opts)
+		body, _ := errorBody(src)
+		stopWatch()
+		return fmt.Errorf("HTTP %s: %s", resp.Status, body)
+	}
+	full := int64(-1)
+	if resp.StatusCode == http.StatusPartialContent {
+		size, ok := rangeEnd(resp.Header.Get("Content-Range"), existing)
+		if !ok {
+			if err := dropPart(part); err != nil {
+				return err
+			}
+			return fmt.Errorf("HTTP %s: Content-Range %q does not continue %d bytes",
+				resp.Status, resp.Header.Get("Content-Range"), existing)
+		}
+		full = size
 	}
 	// Resume only when we asked for a range and the server honored it with
 	// 206; a 200 means the server ignored Range and streams the whole file,
 	// so the stale prefix must be discarded to avoid a corrupt result.
-	resume := existing > 0 && resp.StatusCode == http.StatusPartialContent
+	resume := existing > 0 && full >= 0
 	total := resolveTotal(resp, existing, resume)
 	tmp, err := osOpenPart(part, !resume)
 	if err != nil {
@@ -302,30 +461,17 @@ func downloadOnce(
 		closed = true
 		return tmp.Close()
 	}
-	removePart := false
-	defer func() {
-		_ = closeTmp()
-		if removePart {
-			_ = os.Remove(part)
-		}
-	}()
+	defer func() { _ = closeTmp() }()
 	bar.SetTotal(total)
 	if resume {
 		bar.AddBytes(existing)
 	}
-	var counter atomic.Int64
-	src := &countingReader{r: resp.Body, onRead: func(n int64) {
-		counter.Add(n)
-	}}
-	if opts.StallTimeout > 0 {
-		go watchdog(
-			dlCtx, cancel, stalled, &counter, opts.StallTimeout, opts.StallLimit,
-			opts.Stderr, opts.Name,
-		)
-	}
 	wrapped := bar.WrapReader(src)
-	_, copyErr := io.Copy(tmp, wrapped)
+	stopWatch := startWatchdog(dlCtx, cancel, stalled, &counter, opts)
+	defer stopWatch()
+	written, copyErr := io.Copy(tmp, wrapped)
 	_ = wrapped.Close()
+	stopWatch()
 	if copyErr != nil {
 		// Keep the partial file on transfer errors and stalls: preserving it
 		// is exactly what lets the next attempt resume from where this left.
@@ -337,12 +483,66 @@ func downloadOnce(
 		}
 		return copyErr
 	}
+	// A body that matches its own Content-Length can still stop short of the
+	// end that Content-Range announced; the kept prefix is resumed later.
+	if full >= 0 && existing+written != full {
+		return fmt.Errorf("HTTP %s: body ended at %d of %d bytes", resp.Status,
+			existing+written, full)
+	}
 	if err := tmp.Sync(); err != nil {
 		return err
 	}
 	if err := closeTmp(); err != nil {
 		return err
 	}
+	return publish(ctx, opts, part, dest, resume)
+}
+
+// startWatchdog runs watchdog until the returned function stops it and waits for
+// it to exit, so no stall line can follow the body. The function may be called
+// more than once.
+func startWatchdog(
+	ctx context.Context, cancel context.CancelFunc, stalled *atomic.Bool,
+	counter *atomic.Int64, opts *DownloadOptions,
+) func() {
+	if opts.StallTimeout <= 0 {
+		return func() {}
+	}
+	watchCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watchdog(
+			watchCtx, cancel, stalled, counter, opts.StallTimeout, opts.StallLimit,
+			opts.Stderr, opts.Name,
+		)
+	}()
+	return func() {
+		stop()
+		<-done
+	}
+}
+
+// syncPart flushes a partial file written by an earlier attempt, whose own Sync
+// may have failed, before it is published.
+func syncPart(part string) error {
+	tmp, err := osOpenPart(part, false)
+	if err != nil {
+		return fmt.Errorf("open partial file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	return tmp.Close()
+}
+
+// publish verifies the synced partial file and renames it to dest. A mismatch
+// after a download from the first byte stops the retries: the expected digest
+// itself is wrong.
+func publish(
+	ctx context.Context, opts *DownloadOptions, part, dest string, resumed bool,
+) error {
 	if opts.WantDigest != "" {
 		// Hash the finished file in a single pass rather than streaming while
 		// writing: this stays correct whether the file was resumed or fetched
@@ -352,26 +552,54 @@ func downloadOnce(
 			return err
 		}
 		if got != opts.WantDigest {
-			removePart = true
-			return fmt.Errorf(
+			mismatch := fmt.Errorf(
 				"digest mismatch: expected %s, received %s", opts.WantDigest, got,
 			)
+			// A partial file that is still there would be resumed, so retry.
+			if err := dropPart(part); err != nil {
+				return fmt.Errorf("%w; %w", mismatch, err)
+			}
+			if resumed {
+				return mismatch
+			}
+			return &stopRetry{mismatch}
 		}
 	}
-	if err := os.Chmod(part, opts.FileMode); err != nil {
+	// One descriptor that refuses a symlink sets the mode and takes it back,
+	// even when FileMode denies the owner reading.
+	f, err := os.OpenFile(part, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err == nil {
+		defer f.Close()
+		err = f.Chmod(opts.FileMode)
+	}
+	if err != nil {
+		return err
+	}
+	// The partial file goes back to private when it stays.
+	if err := ctx.Err(); err != nil {
+		_ = f.Chmod(0o600)
 		return err
 	}
 	if err := os.Rename(part, dest); err != nil {
+		_ = f.Chmod(0o600)
 		return err
 	}
 	return nil
 }
 
-// partialSize returns the size of an existing partial file, or zero when it is
-// absent, a directory or otherwise unusable as a resume source.
+// partialSize returns the size of a partial file that is safe to resume: a
+// regular file of this user that the owner can read, with no other hard link
+// and not a symlink. Anything else gives zero, and the fresh download replaces
+// it.
 func partialSize(part string) int64 {
-	fi, err := os.Stat(part)
-	if err != nil || fi.IsDir() {
+	fi, err := os.Lstat(part)
+	if err != nil || !fi.Mode().IsRegular() {
+		return 0
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	// chmodPart and sha256File open the file for reading.
+	if !ok || st.Nlink != 1 || int(st.Uid) != geteuid() ||
+		fi.Mode().Perm()&0o400 == 0 {
 		return 0
 	}
 	return fi.Size()
@@ -407,6 +635,61 @@ func parseContentRangeTotal(header string) int64 {
 		return 0
 	}
 	return total
+}
+
+// rangeSpec returns a Content-Range value after its unit, which must be bytes;
+// HTTP compares units without regard to case.
+func rangeSpec(header string) (string, bool) {
+	unit, spec, ok := strings.Cut(header, " ")
+	return spec, ok && strings.EqualFold(unit, "bytes")
+}
+
+// rangeEnd checks that a 206 Content-Range of the form "bytes <start>-<end>/<size>"
+// continues a partial file of offset bytes up to the end of the file, and returns
+// the full size.
+func rangeEnd(header string, offset int64) (int64, bool) {
+	spec, ok := rangeSpec(header)
+	span, total, hasTotal := strings.Cut(spec, "/")
+	first, last, hasLast := strings.Cut(span, "-")
+	start, errStart := strconv.ParseInt(first, 10, 64)
+	end, errEnd := strconv.ParseInt(last, 10, 64)
+	size, errSize := strconv.ParseInt(total, 10, 64)
+	// size > 0 keeps size-1 from overflowing on a hostile header.
+	return size, ok && hasTotal && hasLast && errStart == nil && errEnd == nil &&
+		errSize == nil && start == offset && end >= start && size > 0 && size-1 == end
+}
+
+// unsatisfiedSize returns the full size from a 416 Content-Range of the form
+// "bytes */<size>".
+func unsatisfiedSize(header string) (int64, bool) {
+	spec, ok := rangeSpec(header)
+	total, isSize := strings.CutPrefix(spec, "*/")
+	size, err := strconv.ParseInt(total, 10, 64)
+	return size, ok && isSize && err == nil
+}
+
+// redactURLError drops the user info, query and fragment from the URL of a
+// request error: they may carry credentials, and the retry log prints the error.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		urlErr.URL = redactURL(urlErr.URL)
+		// net/http quotes a Location header it cannot parse, query and all.
+		if strings.HasPrefix(urlErr.Err.Error(), "failed to parse Location header") {
+			urlErr.Err = errors.New("failed to parse Location header")
+		}
+	}
+	return err
+}
+
+// redactURL drops the parts of a URL that may carry credentials.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(invalid URL)"
+	}
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
+	return u.String()
 }
 
 func watchdog(
