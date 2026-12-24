@@ -20,7 +20,7 @@ type gitConfig struct {
 	depth, maxCount                                  int
 	bare, mergeBase                                  bool
 	paths                                            []string
-	stderr                                           io.Writer
+	stdout, stderr                                   io.Writer
 }
 
 // GitOption configures the Git helpers.
@@ -39,6 +39,11 @@ func WithGitDir(dir string) GitOption { return func(c *gitConfig) { c.dir = dir 
 // WithGitStderr sets the error stream.
 func WithGitStderr(w io.Writer) GitOption {
 	return func(c *gitConfig) { c.stderr = w }
+}
+
+// withGitStdout sets the output stream of GitClone, defaulting to os.Stdout.
+func withGitStdout(w io.Writer) GitOption {
+	return func(c *gitConfig) { c.stdout = w }
 }
 
 // WithGitURL sets the clone URL.
@@ -119,7 +124,8 @@ func GitClone(ctx context.Context, opts ...GitOption) error {
 		args = append(args, "--filter="+c.filter)
 	}
 	args = append(args, "--", c.url, c.dir)
-	return RunCommand(ctx, WithCommand(c.binary, args...), WithCommandStderr(c.stderr))
+	return RunCommand(ctx, WithCommand(c.binary, args...), WithCommandStdout(c.stdout),
+		WithCommandStderr(c.stderr))
 }
 
 // GitChangedFiles returns paths changed between Base and Head, relative to the

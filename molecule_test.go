@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -49,7 +50,7 @@ func TestPrepare(t *testing.T) {
 	t.Run("missing github token errors when required", func(t *testing.T) {
 		t.Setenv(GitHubTokenEnv, "")
 		_, err := Prepare(context.Background(), PrepareOptions{
-			RoleDir: "role", RequireGitHubToken: true,
+			RoleDir: "role", RequireGitHubToken: true, HomeDir: t.TempDir(),
 		})
 		if err == nil {
 			t.Error("expected error when GitHubTokenEnv is unset")
@@ -123,7 +124,7 @@ func TestPrepare(t *testing.T) {
 
 	t.Run("ensure moreutils failure propagates", func(t *testing.T) {
 		_, err := Prepare(context.Background(), PrepareOptions{
-			RoleDir: "role", EnsureMoreutils: true,
+			RoleDir: "role", EnsureMoreutils: true, HomeDir: t.TempDir(),
 			PackagesOverride: func(o *EnsurePackagesOptions) {
 				o.DpkgStatusFile = filepath.Join(t.TempDir(), "does-not-exist")
 			},
@@ -148,15 +149,21 @@ func TestPrepare(t *testing.T) {
 
 	t.Run("resolve paths failure propagates", func(t *testing.T) {
 		srv := newFakeAppImageServer(t, assetName, payload)
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatalf("seed blocker file: %v", err)
+		}
 		_, err := Prepare(context.Background(), PrepareOptions{
 			RoleDir:       "role",
 			AppImageName:  assetName,
 			Isolated:      true,
+			TmpBase:       blocker,
+			TmpPrefix:     "mega-base",
 			HomeDir:       t.TempDir(),
 			FetchOverride: fakeFetchOverride(srv),
 		})
 		if err == nil {
-			t.Error("expected error when Isolated is true without TmpPrefix")
+			t.Error("expected error when the isolated tmp base is a file")
 		}
 	})
 
@@ -181,19 +188,19 @@ func TestPrepare(t *testing.T) {
 		}
 	})
 
-	t.Run("link role failure with resolved paths propagates", func(t *testing.T) {
+	t.Run("existing isolated dir errors and is kept", func(t *testing.T) {
 		srv := newFakeAppImageServer(t, assetName, payload)
 		restore := uuidV7
 		uuidV7 = func() (string, error) { return "fixed-uuid", nil }
 		defer func() { uuidV7 = restore }()
 		base := t.TempDir()
 		isolated := filepath.Join(base, "mega-base-tests-fixed-uuid")
+		marker := filepath.Join(isolated, "marker")
 		if err := os.MkdirAll(isolated, 0o755); err != nil {
 			t.Fatalf("seed isolated dir: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(isolated, "roles2test"), []byte("x"),
-			0o600); err != nil {
-			t.Fatalf("seed roles path blocker: %v", err)
+		if err := os.WriteFile(marker, []byte("x"), 0o600); err != nil {
+			t.Fatalf("seed marker: %v", err)
 		}
 		_, err := Prepare(context.Background(), PrepareOptions{
 			RoleDir:       "role",
@@ -205,10 +212,125 @@ func TestPrepare(t *testing.T) {
 			FetchOverride: fakeFetchOverride(srv),
 		})
 		if err == nil {
+			t.Error("expected error when the isolated directory already exists")
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("existing isolated directory was not kept: %v", err)
+		}
+	})
+
+	t.Run("link role failure removes the isolated dir", func(t *testing.T) {
+		srv := newFakeAppImageServer(t, assetName, payload)
+		restore := uuidV7
+		uuidV7 = func() (string, error) { return "fixed-uuid", nil }
+		defer func() { uuidV7 = restore }()
+		base := t.TempDir()
+		isolated := filepath.Join(base, "mega-base-tests-fixed-uuid")
+		fetch := fakeFetchOverride(srv)
+		_, err := Prepare(context.Background(), PrepareOptions{
+			RoleDir:      "role",
+			AppImageName: assetName,
+			Isolated:     true,
+			TmpBase:      base,
+			TmpPrefix:    "mega-base",
+			HomeDir:      t.TempDir(),
+			FetchOverride: func(o *FetchOptions) {
+				fetch(o)
+				// The isolated directory exists by now; a file in place of roles2test
+				// makes linkRole fail.
+				if err := os.WriteFile(filepath.Join(isolated, "roles2test"), []byte("x"),
+					0o600); err != nil {
+					t.Errorf("seed roles path blocker: %v", err)
+				}
+			},
+		})
+		if err == nil {
 			t.Error("expected error when linkRole cannot create roles2test dir")
 		}
 		if _, err := os.Stat(isolated); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("isolated directory was not cleaned up: %v", err)
+		}
+	})
+
+	t.Run("bad settings fail before any action", func(t *testing.T) {
+		tests := []struct {
+			name string
+			opts PrepareOptions
+			env  map[string]string
+		}{
+			{name: "dot RoleDir", opts: PrepareOptions{RoleDir: ".", HomeDir: "/h"}},
+			{name: "dot-dot RoleDir", opts: PrepareOptions{RoleDir: "..", HomeDir: "/h"}},
+			{name: "RoleDir with slash", opts: PrepareOptions{RoleDir: "a/b", HomeDir: "/h"}},
+			{name: "RoleDir with NUL", opts: PrepareOptions{RoleDir: "a\x00b", HomeDir: "/h"}},
+			{
+				name: "empty TmpPrefix",
+				opts: PrepareOptions{RoleDir: "role", Isolated: true, HomeDir: "/h"},
+			},
+			{
+				name: "TmpPrefix with slash",
+				opts: PrepareOptions{
+					RoleDir: "role", Isolated: true, TmpPrefix: "x/y", HomeDir: "/h",
+				},
+			},
+			{
+				name: "empty HomeDir and HOME",
+				opts: PrepareOptions{RoleDir: "role"},
+				env:  map[string]string{"HOME": ""},
+			},
+			{
+				name: "blank required token",
+				opts: PrepareOptions{
+					RoleDir: "role", RequireGitHubToken: true, HomeDir: "/h",
+				},
+				env: map[string]string{GitHubTokenEnv: " \t"},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				for k, v := range tt.env {
+					t.Setenv(k, v)
+				}
+				installed := false
+				opts := tt.opts
+				opts.EnsureMoreutils = true
+				opts.PackagesOverride = func(o *EnsurePackagesOptions) {
+					installed = true
+					o.DpkgStatusFile = filepath.Join(t.TempDir(), "does-not-exist")
+				}
+				if _, err := Prepare(context.Background(), opts); err == nil {
+					t.Error("expected error for bad settings")
+				}
+				if installed {
+					t.Error("packages were installed before the settings check")
+				}
+			})
+		}
+	})
+
+	t.Run("relative SourceDir is joined to the working directory", func(t *testing.T) {
+		srv := newFakeAppImageServer(t, assetName, payload)
+		restore := osGetwdFn
+		osGetwdFn = func() (string, error) { return "/work", nil }
+		defer func() { osGetwdFn = restore }()
+		got, err := Prepare(context.Background(), PrepareOptions{
+			RoleDir:       "role",
+			SourceDir:     "rel/role",
+			AppImageName:  assetName,
+			Isolated:      true,
+			TmpBase:       t.TempDir(),
+			TmpPrefix:     "mega-base",
+			HomeDir:       t.TempDir(),
+			FetchOverride: fakeFetchOverride(srv),
+		})
+		if err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+		resolved, err := os.Readlink(filepath.Join(got.RolesPath, "role"))
+		if err != nil {
+			t.Fatalf("readlink: %v", err)
+		}
+		if resolved != "/work/rel/role" {
+			t.Errorf("role symlink target = %q, want %q", resolved, "/work/rel/role")
 		}
 	})
 
@@ -372,6 +494,42 @@ func Test_fetchAppImage(t *testing.T) {
 			t.Errorf("Authorization header = %q, want %q", gotAuth, "Bearer secret-token")
 		}
 	})
+
+	t.Run("blank token falls back to GITHUB_TOKEN", func(t *testing.T) {
+		var gotAuth string
+		authMux := http.NewServeMux()
+		authMux.HandleFunc("/repos/raven428/container-images/releases/latest",
+			func(w http.ResponseWriter, r *http.Request) {
+				gotAuth = r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tag_name": "v1", "assets": []map[string]any{},
+				})
+			})
+		authSrv := httptest.NewServer(authMux)
+		t.Cleanup(authSrv.Close)
+		t.Setenv(GitHubTokenEnv, " \t")
+		t.Setenv("GITHUB_TOKEN", " gh-token ")
+		var gotToken string
+		fetch := fakeFetchOverride(authSrv)
+		_, err := fetchAppImage(context.Background(), PrepareOptions{
+			AppImageName: "not-found.AppImage",
+			HomeDir:      t.TempDir(),
+			FetchOverride: func(o *FetchOptions) {
+				gotToken = o.Token
+				fetch(o)
+			},
+		}, io.Discard, io.Discard)
+		if err == nil {
+			t.Fatal("expected error, asset does not exist on fake server")
+		}
+		if gotToken != "gh-token" {
+			t.Errorf("FetchOptions.Token = %q, want %q", gotToken, "gh-token")
+		}
+		if gotAuth != "Bearer gh-token" {
+			t.Errorf("Authorization header = %q, want %q", gotAuth, "Bearer gh-token")
+		}
+	})
 }
 
 func Test_resolveMoleculePaths(t *testing.T) {
@@ -392,13 +550,6 @@ func Test_resolveMoleculePaths(t *testing.T) {
 		}
 		if isolatedDir != "" {
 			t.Errorf("isolatedDir = %q, want empty", isolatedDir)
-		}
-	})
-
-	t.Run("isolated without prefix errors", func(t *testing.T) {
-		_, _, _, err := resolveMoleculePaths(PrepareOptions{Isolated: true})
-		if err == nil {
-			t.Error("expected error when TmpPrefix is empty")
 		}
 	})
 
@@ -447,15 +598,22 @@ func Test_resolveMoleculePaths(t *testing.T) {
 
 	t.Run("isolated falls back to default base when unset", func(t *testing.T) {
 		t.Setenv(runnerTempEnv, "")
+		suffix, err := restoreUUID()
+		if err != nil {
+			t.Fatalf("uuidV7() error = %v", err)
+		}
+		restore := uuidV7
+		uuidV7 = func() (string, error) { return suffix, nil }
+		defer func() { uuidV7 = restore }()
+		wantDir := filepath.Join(defaultIsolatedBase,
+			"mega-base-default-base-test-tests-"+suffix)
+		t.Cleanup(func() { _ = os.RemoveAll(wantDir) })
 		_, _, isolatedDir, err := resolveMoleculePaths(PrepareOptions{
 			Isolated: true, TmpPrefix: "mega-base-default-base-test",
 		})
 		if err != nil {
 			t.Fatalf("resolveMoleculePaths() error = %v", err)
 		}
-		defer func() { _ = os.RemoveAll(isolatedDir) }()
-		wantDir := filepath.Join(defaultIsolatedBase,
-			"mega-base-default-base-test-tests-fixed-uuid")
 		if isolatedDir != wantDir {
 			t.Errorf("isolatedDir = %q, want %q", isolatedDir, wantDir)
 		}
@@ -702,6 +860,40 @@ func TestMoleculeCreate(t *testing.T) {
 			}
 		})
 	}
+	t.Run("missing scenario or log base runs nothing", func(t *testing.T) {
+		for _, opts := range []MoleculeCreateOptions{
+			{MoleculeBinary: okBin, LogBase: "/tmp/molecule-x"},
+			{MoleculeBinary: okBin, Scenario: "default"},
+		} {
+			stdout := &bytes.Buffer{}
+			opts.Stdout = stdout
+			if err := MoleculeCreate(context.Background(), opts); err == nil {
+				t.Errorf("MoleculeCreate(%q, %q) error = nil, want error",
+					opts.Scenario, opts.LogBase)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("MoleculeCreate() stdout = %q, want nothing run", stdout.String())
+			}
+		}
+	})
+	t.Run("empty roles path keeps inherited ANSIBLE_ROLES_PATH", func(t *testing.T) {
+		t.Setenv("ANSIBLE_ROLES_PATH", "/inherited")
+		stdout := &bytes.Buffer{}
+		err := MoleculeCreate(context.Background(), MoleculeCreateOptions{
+			MoleculeBinary: okBin, Scenario: "default", LogBase: "/tmp/molecule-x",
+			Stdout: stdout, Stderr: &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("MoleculeCreate() error = %v", err)
+		}
+		want := "\n\n\nmolecule [create] action\n" +
+			"args: molecule -v create -s default\n" +
+			"ANSIBLE_LOG_PATH=/tmp/molecule-x-0create\n" +
+			"ANSIBLE_ROLES_PATH=/inherited\n"
+		if got := stdout.String(); got != want {
+			t.Errorf("MoleculeCreate() stdout = %q, want %q", got, want)
+		}
+	})
 }
 
 // writeCountingFailBin creates a fake molecule binary that succeeds on its
@@ -750,7 +942,7 @@ func TestRunGroup(t *testing.T) {
 		{
 			name: "missing counter errors",
 			args: args{ctx: context.Background(), opts: RunGroupOptions{
-				MoleculeBinary: okBin,
+				MoleculeBinary: okBin, Scenario: "default", LogBase: "/tmp/molecule-x",
 			}},
 			wantErr: true,
 		},
@@ -817,6 +1009,31 @@ func TestRunGroup(t *testing.T) {
 			if *counter != step {
 				t.Errorf(
 					"step %d: counter stopped at %d, want %d", step, *counter, step)
+			}
+		}
+	})
+	t.Run("bad scenario, log base or tag runs nothing", func(t *testing.T) {
+		for _, opts := range []RunGroupOptions{
+			{MoleculeBinary: okBin, LogBase: "/tmp/molecule-x"},
+			{MoleculeBinary: okBin, Scenario: "default"},
+			{
+				MoleculeBinary: okBin, Scenario: "default", LogBase: "/tmp/molecule-x",
+				Tag: "service/start",
+			},
+			{
+				MoleculeBinary: okBin, Scenario: "default", LogBase: "/tmp/molecule-x",
+				Tag: "service\x00start",
+			},
+		} {
+			stdout := &bytes.Buffer{}
+			opts.Stdout, opts.Counter = stdout, newIntPtr(1)
+			if err := RunGroup(context.Background(), opts); err == nil {
+				t.Errorf("RunGroup(%q, %q, tag %q) error = nil, want error",
+					opts.Scenario, opts.LogBase, opts.Tag)
+			}
+			if *opts.Counter != 1 || stdout.Len() != 0 {
+				t.Errorf("RunGroup() counter = %d, stdout = %q, want nothing run",
+					*opts.Counter, stdout.String())
 			}
 		}
 	})
@@ -1045,7 +1262,8 @@ func writeFakeGit(t *testing.T, dir, name string, code int) string {
 	path := filepath.Join(dir, name)
 	body := "#!/bin/sh\n" +
 		"echo \"git: $*\"\n" +
-		"[ " + strconv.Itoa(code) + " -eq 0 ] && mkdir -p \"$5\"\n" +
+		"for last; do :; done\n" +
+		"[ " + strconv.Itoa(code) + " -eq 0 ] && mkdir -p \"$last\"\n" +
 		"exit " + strconv.Itoa(code) + "\n"
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake git %s: %v", name, err)
@@ -1177,6 +1395,100 @@ func TestCloneRoleRefs(t *testing.T) {
 		})
 		if err == nil {
 			t.Error("expected error when stale role cannot be removed")
+		}
+	})
+	t.Run("clones with GitClone and writes git stdout", func(t *testing.T) {
+		t.Setenv(envVar, "v1.2.3")
+		dir := t.TempDir()
+		rolesPath := filepath.Join(dir, "roles")
+		stdout := &bytes.Buffer{}
+		err := CloneRoleRefs(context.Background(), CloneRoleRefsOptions{
+			Refs:      []RoleRef{{EnvVar: envVar, RepoURL: "-u.git", RoleDir: "role"}},
+			RolesPath: rolesPath,
+			GitBinary: writeFakeGit(t, dir, "git-ok", 0),
+			Stdout:    stdout,
+		})
+		if err != nil {
+			t.Fatalf("CloneRoleRefs() error = %v", err)
+		}
+		want := envVar + "=v1.2.3\ngit: clone --branch v1.2.3 -- -u.git " +
+			filepath.Join(rolesPath, "role") + "\n"
+		if got := stdout.String(); got != want {
+			t.Errorf("CloneRoleRefs() stdout = %q, want %q", got, want)
+		}
+	})
+	t.Run("bad ref fails before any change", func(t *testing.T) {
+		const unsetVar = "GOTESTS_ROLE_REF_UNSET"
+		t.Setenv(envVar, "v1.2.3")
+		t.Setenv(unsetVar, "")
+		for _, bad := range []RoleRef{
+			{EnvVar: "", RepoURL: "u.git", RoleDir: "other"},
+			{EnvVar: unsetVar, RepoURL: "", RoleDir: "other"},
+			{EnvVar: unsetVar, RepoURL: "u.git", RoleDir: ""},
+			{EnvVar: unsetVar, RepoURL: "u.git", RoleDir: "."},
+			{EnvVar: unsetVar, RepoURL: "u.git", RoleDir: ".."},
+			{EnvVar: unsetVar, RepoURL: "u.git", RoleDir: "a/b"},
+		} {
+			dir := t.TempDir()
+			rolesPath := filepath.Join(dir, "roles")
+			marker := filepath.Join(rolesPath, "role", "stale-marker")
+			if err := os.MkdirAll(marker, 0o755); err != nil {
+				t.Fatalf("seed stale role: %v", err)
+			}
+			stdout := &bytes.Buffer{}
+			err := CloneRoleRefs(context.Background(), CloneRoleRefsOptions{
+				Refs:      []RoleRef{{EnvVar: envVar, RepoURL: "u.git", RoleDir: "role"}, bad},
+				RolesPath: rolesPath,
+				GitBinary: writeFakeGit(t, dir, "git-ok", 0),
+				Stdout:    stdout,
+			})
+			if err == nil {
+				t.Errorf("CloneRoleRefs(%+v) error = nil, want error", bad)
+			}
+			if _, statErr := os.Stat(marker); statErr != nil || stdout.Len() != 0 {
+				t.Errorf("CloneRoleRefs(%+v) changed the roles: stat %v, stdout %q",
+					bad, statErr, stdout.String())
+			}
+		}
+	})
+	t.Run("canceled context keeps the role", func(t *testing.T) {
+		t.Setenv(envVar, "v1.2.3")
+		dir := t.TempDir()
+		rolesPath := filepath.Join(dir, "roles")
+		marker := filepath.Join(rolesPath, "role", "stale-marker")
+		if err := os.MkdirAll(marker, 0o755); err != nil {
+			t.Fatalf("seed stale role: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := CloneRoleRefs(ctx, CloneRoleRefsOptions{
+			Refs:      []RoleRef{{EnvVar: envVar, RepoURL: "u.git", RoleDir: "role"}},
+			RolesPath: rolesPath,
+			GitBinary: writeFakeGit(t, dir, "git-ok", 0),
+			Stdout:    &bytes.Buffer{},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("CloneRoleRefs() error = %v, want context.Canceled", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("role removed despite the canceled context: %v", err)
+		}
+	})
+	t.Run("clone error names the role without the URL", func(t *testing.T) {
+		t.Setenv(envVar, "v1.2.3")
+		dir := t.TempDir()
+		err := CloneRoleRefs(context.Background(), CloneRoleRefsOptions{
+			Refs: []RoleRef{{
+				EnvVar: envVar, RepoURL: "https://user:secret@example.test/r.git",
+				RoleDir: "role",
+			}},
+			RolesPath: filepath.Join(dir, "roles"),
+			GitBinary: writeFakeGit(t, dir, "git-fail", 1),
+			Stdout:    &bytes.Buffer{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "clone role role") ||
+			strings.Contains(err.Error(), "secret") {
+			t.Errorf("CloneRoleRefs() error = %v, want the role without the URL", err)
 		}
 	})
 }

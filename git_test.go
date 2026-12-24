@@ -3,6 +3,7 @@ package ci
 
 // cspell:ignore oneline NOSYSTEM
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -54,6 +55,17 @@ func TestGitClone(t *testing.T) {
 		WithGitRef("r"),
 	); err == nil {
 		t.Fatal("exit error")
+	}
+}
+func Test_withGitStdout(t *testing.T) {
+	var out bytes.Buffer
+	binary := testScript(t, "echo cloned")
+	if err := GitClone(context.Background(), WithGitBinary(binary), WithGitURL("u"),
+		WithGitRef("r"), withGitStdout(&out)); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "cloned\n" {
+		t.Fatalf("stdout %q", out.String())
 	}
 }
 func TestGitChangedFiles(t *testing.T) {

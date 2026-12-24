@@ -24,7 +24,8 @@ const appImageRepo = "raven428/container-images"
 
 // GitHubTokenEnv is the environment variable checked by Prepare when
 // PrepareOptions.RequireGitHubToken is set, and used (together with
-// GITHUB_TOKEN) to authenticate the AppImage download.
+// GITHUB_TOKEN) to authenticate the AppImage download. Both values are trimmed
+// first, so a whitespace-only value counts as unset.
 const GitHubTokenEnv = "ANSIBLE_GITHUB_TOKEN"
 
 // defaultRolesPath is the ANSIBLE_ROLES_PATH used when PrepareOptions.Isolated
@@ -61,10 +62,12 @@ var osGetwdFn = os.Getwd
 type PrepareOptions struct {
 	// RoleDir is the symlink name created under the resolved
 	// ANSIBLE_ROLES_PATH, pointing at SourceDir. It is the historical role
-	// directory name, e.g. "ansible-mega-base".
+	// directory name, e.g. "ansible-mega-base". It must be one nonempty valid
+	// UTF-8 path segment without '/' or control characters, not "." or "..".
 	RoleDir string
-	// SourceDir is the directory symlinked into ANSIBLE_ROLES_PATH/RoleDir.
-	// When empty, the current working directory is used.
+	// SourceDir is the directory symlinked into ANSIBLE_ROLES_PATH/RoleDir;
+	// empty means the working directory. A relative path is joined to it
+	// lexically, without resolving symlinks or checking that it exists.
 	SourceDir string
 	// AppImageName is the exact AppImage asset file name to fetch. When
 	// empty, defaultAppImageName is used.
@@ -72,8 +75,8 @@ type PrepareOptions struct {
 	// AppImageRelease selects the GitHub release: "latest" (the default when
 	// empty) or an explicit tag.
 	AppImageRelease string
-	// RequireGitHubToken makes Prepare fail early when GitHubTokenEnv is not
-	// set, mirroring the mandatory-variable check in prepare.sh.
+	// RequireGitHubToken makes Prepare fail early when GitHubTokenEnv is unset
+	// or blank, mirroring the mandatory-variable check in prepare.sh.
 	RequireGitHubToken bool
 	// EnsureMoreutils installs the moreutils package (needed by callers that
 	// rely on `sponge`) via EnsurePackages before continuing.
@@ -82,7 +85,8 @@ type PrepareOptions struct {
 	// per-run unique directory, safe for multiple concurrent runners on one
 	// host. When false, the historical shared paths are reused verbatim,
 	// which is preferable for manual/local runs since it avoids re-fetching
-	// galaxy dependencies on every invocation.
+	// galaxy dependencies on every invocation. The shared roles path is common to
+	// every run on the host, so concurrent runs replace each other's role link.
 	Isolated bool
 	// TmpBase overrides the parent directory used to create the per-run
 	// unique directory when Isolated is true. When empty, the runnerTempEnv
@@ -90,10 +94,11 @@ type PrepareOptions struct {
 	TmpBase string
 	// TmpPrefix names the per-run unique directory when Isolated is true,
 	// e.g. "mega-base" yields "/var/tmp/mega-base-tests-<uuid>". Required
-	// when Isolated is true.
+	// when Isolated is true, as one path segment like RoleDir.
 	TmpPrefix string
 	// HomeDir overrides $HOME for locating the downloaded AppImage. When
-	// empty, the HOME environment variable is used.
+	// empty, the HOME environment variable is used; Prepare fails when both
+	// are empty.
 	HomeDir string
 	// FetchOverride, when set, is called with the FetchOptions Prepare is
 	// about to use, allowing tests (or callers) to tweak fields such as
@@ -118,8 +123,9 @@ type PrepareResult struct {
 	RolesPath string
 	// LogBase is the ANSIBLE_LOG_PATH prefix, without the per-step suffix.
 	LogBase string
-	// IsolatedDir is the per-run unique directory created when
-	// PrepareOptions.Isolated is true, and empty otherwise.
+	// IsolatedDir is the per-run unique directory created with mode 0700 when
+	// PrepareOptions.Isolated is true, and empty otherwise. The caller removes
+	// it; Prepare removes it only after its own failure.
 	IsolatedDir string
 }
 
@@ -127,10 +133,28 @@ type PrepareResult struct {
 // ansible role repositories: it optionally checks for a mandatory GitHub
 // token, optionally ensures moreutils is installed, fetches the ansible
 // AppImage, resolves ANSIBLE_ROLES_PATH (isolated or shared) and symlinks
-// SourceDir under it.
+// SourceDir under it. RoleDir, TmpPrefix, the home directory and the required
+// token are checked before any package install, download or file change.
+//
+// The AppImage is fetched with FetchOptions.FallbackToExisting set, so when the
+// release lookup or the download fails, an existing copy in <home>/bin is used
+// instead, even an outdated one.
+//
+// The role link replaces whatever has its name under the roles path. The source
+// is not checked, so a missing one leaves a dangling link. The printed lines
+// only decorate the output, so a failed write does not fail Prepare.
 func Prepare(ctx context.Context, opts PrepareOptions) (PrepareResult, error) {
-	if opts.RoleDir == "" {
-		return PrepareResult{}, errors.New("molecule: RoleDir is required")
+	if !validSegment(opts.RoleDir) {
+		return PrepareResult{}, fmt.Errorf("molecule: invalid RoleDir %q", opts.RoleDir)
+	}
+	if opts.Isolated && !validSegment(opts.TmpPrefix) {
+		return PrepareResult{}, fmt.Errorf("molecule: invalid TmpPrefix %q", opts.TmpPrefix)
+	}
+	if opts.HomeDir == "" {
+		opts.HomeDir = os.Getenv("HOME")
+	}
+	if opts.HomeDir == "" {
+		return PrepareResult{}, errors.New("molecule: HomeDir and HOME are empty")
 	}
 	stdout, stderr := opts.Stdout, opts.Stderr
 	if stdout == nil {
@@ -139,7 +163,7 @@ func Prepare(ctx context.Context, opts PrepareOptions) (PrepareResult, error) {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	if opts.RequireGitHubToken && os.Getenv(GitHubTokenEnv) == "" {
+	if opts.RequireGitHubToken && strings.TrimSpace(os.Getenv(GitHubTokenEnv)) == "" {
 		return PrepareResult{}, fmt.Errorf(
 			"mandatory variable [%s] not found", GitHubTokenEnv)
 	}
@@ -162,11 +186,13 @@ func Prepare(ctx context.Context, opts PrepareOptions) (PrepareResult, error) {
 		return PrepareResult{}, err
 	}
 	sourceDir := opts.SourceDir
-	if sourceDir == "" {
-		if sourceDir, err = osGetwdFn(); err != nil {
+	if !filepath.IsAbs(sourceDir) {
+		var cwd string
+		if cwd, err = osGetwdFn(); err != nil {
 			cleanupIsolatedDir(isolatedDir)
 			return PrepareResult{}, fmt.Errorf("resolve working directory: %w", err)
 		}
+		sourceDir = filepath.Join(cwd, sourceDir)
 	}
 	if err := linkRole(rolesPath, opts.RoleDir, sourceDir, stdout); err != nil {
 		cleanupIsolatedDir(isolatedDir)
@@ -209,7 +235,8 @@ func fetchAppImage(
 		AssetName: name,
 		DestDir:   filepath.Join(home, "bin"),
 		Token: firstNonEmpty(
-			os.Getenv(GitHubTokenEnv), os.Getenv("GITHUB_TOKEN"),
+			strings.TrimSpace(os.Getenv(GitHubTokenEnv)),
+			strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
 		),
 		FallbackToExisting: true,
 		Stdout:             stdout,
@@ -237,9 +264,6 @@ func resolveMoleculePaths(opts PrepareOptions) (rolesPath, logBase, isolatedDir 
 	if !opts.Isolated {
 		return defaultRolesPath, defaultLogBase + "-" + suffix, "", nil
 	}
-	if opts.TmpPrefix == "" {
-		return "", "", "", errors.New("molecule: TmpPrefix is required when Isolated is true")
-	}
 	base := opts.TmpBase
 	if base == "" {
 		base = os.Getenv(runnerTempEnv)
@@ -247,8 +271,13 @@ func resolveMoleculePaths(opts PrepareOptions) (rolesPath, logBase, isolatedDir 
 	if base == "" {
 		base = defaultIsolatedBase
 	}
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", "", "", fmt.Errorf("create isolated tmp base: %w", err)
+	}
+	// Mkdir fails on an existing directory, so a foreign one is neither reused
+	// nor removed by the cleanup after a later failure.
 	dir := filepath.Join(base, opts.TmpPrefix+"-tests-"+suffix)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		return "", "", "", fmt.Errorf("create isolated tmp dir: %w", err)
 	}
 	rolesPath = filepath.Join(dir, "roles2test")
@@ -318,9 +347,15 @@ type MoleculeCreateOptions struct {
 
 // MoleculeCreate runs `molecule create` for the given scenario, mirroring the
 // "molecule [create] action" step shared by every run-tests.sh script.
+// MoleculeBinary, Scenario and LogBase are required.
+//
+// The banner only decorates the output, so a failed write does not fail the
+// call. Canceling ctx kills molecule but not its children, which may outlive
+// the call; with a Stdout or Stderr that is not an *os.File the call also waits
+// until they close it.
 func MoleculeCreate(ctx context.Context, opts MoleculeCreateOptions) error {
-	if opts.MoleculeBinary == "" {
-		return errors.New("molecule: MoleculeBinary is required")
+	if err := checkRunArgs(opts.MoleculeBinary, opts.Scenario, opts.LogBase); err != nil {
+		return err
 	}
 	stdout, stderr := opts.Stdout, opts.Stderr
 	if stdout == nil {
@@ -353,10 +388,12 @@ type RunGroupOptions struct {
 	// untouched, preserving whatever the caller inherited from os.Environ.
 	RolesPath string
 	// Counter is the shared step counter (bash `n`), incremented after every
-	// molecule invocation. Required, and must be reused across sequential
-	// RunGroup/MoleculeCreate calls belonging to the same run so that
-	// ANSIBLE_LOG_PATH suffixes stay strictly increasing, matching the
-	// historical run-tests.sh behavior.
+	// successful molecule invocation. Required, and must be reused across
+	// sequential RunGroup calls belonging to the same run so that
+	// ANSIBLE_LOG_PATH suffixes stay increasing, matching the historical
+	// run-tests.sh behavior. A failed step leaves it unchanged, so the next
+	// call reuses its number. MoleculeCreate takes no counter and always logs to
+	// LogBase-0create.
 	Counter *int
 	// Stdout receives the printf-style step banners and the command stdout.
 	// Defaults to os.Stdout.
@@ -367,13 +404,19 @@ type RunGroupOptions struct {
 
 // RunGroup reproduces the run_group() shell function shared by
 // run-tests.sh: a converge --check pass, followed by converge and
-// idempotence for both the "action" and "--check" modes.
+// idempotence for both the "action" and "--check" modes. MoleculeBinary,
+// Scenario, LogBase and Counter are required, and Tag must not contain '/' or
+// NUL, since a part of it goes into the log file name. Banners and cancellation
+// behave as in MoleculeCreate.
 func RunGroup(ctx context.Context, opts RunGroupOptions) error {
-	if opts.MoleculeBinary == "" {
-		return errors.New("molecule: MoleculeBinary is required")
+	if err := checkRunArgs(opts.MoleculeBinary, opts.Scenario, opts.LogBase); err != nil {
+		return err
 	}
 	if opts.Counter == nil {
 		return errors.New("molecule: Counter is required")
+	}
+	if strings.ContainsAny(opts.Tag, "/\x00") {
+		return fmt.Errorf("molecule: Tag %q contains '/' or NUL", opts.Tag)
 	}
 	stdout, stderr := opts.Stdout, opts.Stderr
 	if stdout == nil {
@@ -411,6 +454,20 @@ func RunGroup(ctx context.Context, opts RunGroupOptions) error {
 			}
 			*opts.Counter++
 		}
+	}
+	return nil
+}
+
+// checkRunArgs rejects the empty settings that would run molecule with -s ""
+// or write its log next to the working directory.
+func checkRunArgs(binary, scenario, logBase string) error {
+	switch {
+	case binary == "":
+		return errors.New("molecule: MoleculeBinary is required")
+	case scenario == "":
+		return errors.New("molecule: Scenario is required")
+	case logBase == "":
+		return errors.New("molecule: LogBase is required")
 	}
 	return nil
 }
@@ -485,16 +542,17 @@ func runMolecule(
 
 // RoleRef describes one optional role override: when the environment
 // variable named EnvVar is set, the repository at RepoURL is cloned at that
-// branch/ref into RolesPath/RoleDir, replacing any galaxy-installed copy.
+// branch/ref into RolesPath/RoleDir, replacing any galaxy-installed copy. The
+// ref goes to git clone --branch, so it names a tag or a branch, not a commit.
 type RoleRef struct {
 	// EnvVar is the environment variable holding the git ref to clone, e.g.
-	// "MEGA_VAR_REF".
+	// "MEGA_VAR_REF". Required.
 	EnvVar string
 	// RepoURL is the git repository to clone, e.g.
-	// "https://github.com/raven428/ansible-mega-var.git".
+	// "https://github.com/raven428/ansible-mega-var.git". Required.
 	RepoURL string
 	// RoleDir is the directory name created under RolesPath, e.g.
-	// "raven428.mega_var".
+	// "raven428.mega_var", as one path segment like PrepareOptions.RoleDir.
 	RoleDir string
 }
 
@@ -519,9 +577,28 @@ type CloneRoleRefsOptions struct {
 // run-tests.sh across the launch/service/mini-vault repositories. It must run
 // after molecule create, since that is what triggers the galaxy dependency
 // install being overridden.
+//
+// Every RoleRef is checked before any output or change. Errors name the role,
+// not RepoURL, though the stderr of git may still show it.
+//
+// The old role is removed before its clone and is not restored when the clone
+// fails. The context is checked before each removal: one already canceled
+// there keeps the role, one canceled later may leave no role or a partial
+// directory. Banners and cancellation behave as in MoleculeCreate, with git in
+// place of molecule.
 func CloneRoleRefs(ctx context.Context, opts CloneRoleRefsOptions) error {
 	if opts.RolesPath == "" {
 		return errors.New("molecule: RolesPath is required")
+	}
+	for i, ref := range opts.Refs {
+		switch {
+		case ref.EnvVar == "":
+			return fmt.Errorf("molecule: Refs[%d].EnvVar is required", i)
+		case ref.RepoURL == "":
+			return fmt.Errorf("molecule: Refs[%d].RepoURL is required", i)
+		case !validSegment(ref.RoleDir):
+			return fmt.Errorf("molecule: invalid Refs[%d].RoleDir %q", i, ref.RoleDir)
+		}
 	}
 	stdout, stderr := opts.Stdout, opts.Stderr
 	if stdout == nil {
@@ -541,16 +618,17 @@ func CloneRoleRefs(ctx context.Context, opts CloneRoleRefsOptions) error {
 			continue
 		}
 		fmt.Fprintf(stdout, "%s=%s\n", ref.EnvVar, val)
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("clone role %s: %w", ref.RoleDir, err)
+		}
 		target := filepath.Join(opts.RolesPath, ref.RoleDir)
 		if err := os.RemoveAll(target); err != nil {
 			return fmt.Errorf("remove stale role %s: %w", target, err)
 		}
-		cmd := exec.CommandContext(ctx, git,
-			"clone", "--branch", val, ref.RepoURL, target)
-		cmd.Stdout = stdout
-		cmd.Stderr = stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("git clone %s: %w", ref.RepoURL, err)
+		if err := GitClone(ctx, WithGitBinary(git), WithGitURL(ref.RepoURL),
+			WithGitRef(val), WithGitDir(target), withGitStdout(stdout),
+			WithGitStderr(stderr)); err != nil {
+			return fmt.Errorf("clone role %s: %w", ref.RoleDir, err)
 		}
 	}
 	return nil
