@@ -18,7 +18,8 @@ import (
 type FetchOptions struct {
 	// Repo is "owner/name" of the GitHub repository.
 	Repo string
-	// Tag identifies the release. Empty means "latest".
+	// Tag identifies the release. Empty means "latest". An invalid nonempty tag
+	// fails before directory creation, even when FallbackToExisting is set.
 	Tag string
 	// AssetName is the exact asset file name to download.
 	AssetName string
@@ -100,7 +101,8 @@ type fetchReleaseConfig struct {
 	stdout               io.Writer
 }
 
-// WithFetchTag selects the release by tag. Empty means the latest release.
+// WithFetchTag selects the release by tag, using the rules of WithReleaseTag.
+// An empty tag selects the latest release.
 func WithFetchTag(tag string) FetchReleaseOption {
 	return func(c *fetchReleaseConfig) { c.tag = tag }
 }
@@ -164,9 +166,9 @@ func WithFetchStdout(w io.Writer) FetchReleaseOption {
 // The AssetName must match exactly; no substitutions are performed. An HTTP
 // error status gives an error that quotes up to 8192 bytes of the response body.
 //
-// It wraps (*GitHubClient).FetchRelease. NewGitHubClient validates Repo, an empty
-// Token reads public releases anonymously and a nil HTTPClient is built from
-// ConnectTimeout.
+// It wraps (*GitHubClient).FetchRelease. NewGitHubClient checks Repo and any
+// nonempty APIBaseURL and trims Token; a blank token reads public releases
+// anonymously. A nil HTTPClient is built from ConnectTimeout.
 //
 // The release lookup follows the client: 5xx and 408 answers are retried, while
 // other 4xx answers and a missing asset fail at once. The tag is escaped as one
@@ -228,6 +230,7 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 // watchdog and sha256 verification when the API exposes a digest.
 //
 // The client token, backoff, progress setting and stderr serve both steps.
+// Invalid tags fail before directory creation and cannot trigger fallback.
 func (c *GitHubClient) FetchRelease(ctx context.Context,
 	opts ...FetchReleaseOption) (string, error) {
 	f := &fetchReleaseConfig{}
@@ -236,6 +239,9 @@ func (c *GitHubClient) FetchRelease(ctx context.Context,
 	}
 	if f.asset == "" {
 		return "", fmt.Errorf("FetchRelease: asset: %w", ErrMissingOption)
+	}
+	if f.tag != "" && !validReleaseTag(f.tag) {
+		return "", errors.New("FetchRelease: invalid tag")
 	}
 	dl := DownloadOptions{
 		Name:     f.asset,

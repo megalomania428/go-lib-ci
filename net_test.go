@@ -622,19 +622,36 @@ func Test_writeDeadlineConn_Write(t *testing.T) {
 	}
 }
 func Test_retryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	future := now.Add(90 * time.Second)
+	const longest = time.Duration(1<<63 - 1)
 	tests := []struct {
 		value string
 		want  time.Duration
+		ok    bool
 	}{
-		{value: "60", want: time.Minute},
-		{value: "-5", want: -5 * time.Second},
-		{value: "soon"},
-		{value: ""},
+		{"60", time.Minute, true}, {" 060\t", time.Minute, true}, {"0", 0, true},
+		{"-5", 0, false}, {"+5", 0, false}, {"soon", 0, false}, {"", 0, false},
+		{"5.0", 0, false}, {"6\xff", 0, false}, {"999999999999999999999x", 0, false},
+		{"9223372036", 9223372036 * time.Second, true}, {"9223372037", longest, true},
+		{"18446744073709551615", longest, true}, {"999999999999999999999", longest, true},
+		{"60\u00a0", 0, false}, {"\u00a0" + future.Format(http.TimeFormat), 0, false},
+		{"Tue, 22 Dec 2026 12:01:30.5 GMT", 0, false},
+		{"Tue, 22 Dec 2026 12:01:30,500 GMT", 0, false},
+		{"Tuesday, 22-Dec-26 12:01:30.500 GMT", 0, false},
+		{"Tuesday, 22-Dec-26 12:01:30,5 GMT", 0, false},
+		{"Tue Dec 22 12:01:30.5 2026", 0, false}, {"Tue Dec 22 12:01:30,5 2026", 0, false},
+		{future.Format(http.TimeFormat), 90 * time.Second, true},
+		{future.Format("Monday, 02-Jan-06 15:04:05 GMT"), 90 * time.Second, true},
+		{future.Format(time.ANSIC), 90 * time.Second, true},
+		{now.Add(-time.Hour).Format(http.TimeFormat), 0, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.value, func(t *testing.T) {
-			if got := retryAfter(tt.value); got != tt.want {
-				t.Errorf("retryAfter(%q) = %v, want %v", tt.value, got, tt.want)
+			got, ok := retryAfter(tt.value, now)
+			if got != tt.want || ok != tt.ok {
+				t.Errorf("retryAfter(%q) = %v, %v; want %v, %v",
+					tt.value, got, ok, tt.want, tt.ok)
 			}
 		})
 	}

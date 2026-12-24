@@ -95,6 +95,72 @@ func githubSequence(t *testing.T, steps []apiStep) *GitHubClient {
 const releasePath = "/repos/owner/repo/releases"
 
 func TestNewGitHubClient(t *testing.T) {
+	t.Run("strict repository", func(t *testing.T) {
+		for _, repo := range []string{"./r", "o/..", "o/.", "../r", "o/a b", "a?/b",
+			"o/r#", "o/%2F", "o/é", "o/\x00", "o/r\n"} {
+			_, err := NewGitHubClient(WithGitHubRepo(repo), WithGitHubAnonymous(true))
+			if err == nil || !strings.Contains(err.Error(), "owner/name") {
+				t.Errorf("repo %q: %v", repo, err)
+			}
+		}
+	})
+	t.Run("endpoint validation", func(t *testing.T) {
+		u := httptest.NewRequest("GET", "https://example.test", nil).URL
+		u.Host = "[not-ip]"
+		if validGitHubURL(u) {
+			t.Error("accepted a malformed IP literal")
+		}
+		for _, raw := range []string{"", "ftp://h", "https:/api", "https:///api",
+			"ht!tp://invalid-url-with-spaces and stuff",
+			"https://[", "https://:443", "https://host:65536", "https://[not-ip]",
+			"https://user@host", "https://user:private@host", "https://@host",
+			"https://h?", "https://h#", "https://h/p?q=1", "https://h/p#part",
+			"https://\t/api", "https://h/\nx", "https://h/\rx"} {
+			for _, opt := range []GitHubOption{WithGitHubAPIBaseURL(raw),
+				WithGitHubUploadBaseURL(raw)} {
+				_, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("t"), opt)
+				if err == nil || strings.Contains(err.Error(), "private") {
+					t.Errorf("base %q: %v", raw, err)
+				}
+			}
+		}
+		c, err := NewGitHubClient(WithGitHubRepo("a.B_1-x/.hidden"),
+			WithGitHubAnonymous(true), WithGitHubAPIBaseURL(""),
+			WithGitHubAPIBaseURL("HTTPS://h/api%2Fv3///"),
+			WithGitHubUploadBaseURL("https://[::1]:8443/up/"))
+		if err != nil || c.api != "HTTPS://h/api%2Fv3" || c.upload != "https://[::1]:8443/up" {
+			t.Fatalf("valid prefixes: %+v, %v", c, err)
+		}
+	})
+	t.Run("validation order", func(t *testing.T) {
+		for _, tt := range []struct{ repo, api, upload, want string }{
+			{"bad", "", "", "owner/name"},
+			{"o/r", "", "", "API base URL"},
+			{"o/r", "https://example.test", "", "upload base URL"},
+		} {
+			for _, token := range []string{"", "bad\ntoken"} {
+				_, err := NewGitHubClient(WithGitHubToken(token),
+					WithGitHubUploadBaseURL(tt.upload), WithGitHubAPIBaseURL(tt.api),
+					WithGitHubRepo(tt.repo))
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("got %v, want error about %s", err, tt.want)
+				}
+			}
+		}
+	})
+	t.Run("invalid token", func(t *testing.T) {
+		for _, token := range []string{"private\nx", "a\x7f" + "private", "private\x00x"} {
+			_, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+				WithGitHubToken(token))
+			if err == nil || strings.Contains(err.Error(), "private") {
+				t.Errorf("invalid token: %v", err)
+			}
+		}
+		_, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken(" \t\r\n"))
+		if !errors.Is(err, ErrMissingOption) {
+			t.Fatalf("missing token: %v", err)
+		}
+	})
 	for _, opts := range [][]GitHubOption{nil, {WithGitHubRepo("owner/repo")},
 		{WithGitHubRepo("owner/repo"), WithGitHubAnonymous(false)}} {
 		if _, err := NewGitHubClient(opts...); !errors.Is(err, ErrMissingOption) {
@@ -131,11 +197,17 @@ func TestNewGitHubClient_Anonymous(t *testing.T) {
 	for _, tt := range []struct{ name, token, want string }{
 		{"empty token", "", ""},
 		{"token", "secret", "Bearer secret"},
+		{"blank token", " \t ", ""},
+		{"trimmed token", "  secret  ", "Bearer secret"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var got []string
 			server := httptest.NewServer(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					values := r.Header.Values("Authorization")
+					if len(values) > 1 || (len(values) == 0) != (tt.want == "") {
+						t.Errorf("unexpected Authorization header: %q", values)
+					}
 					got = append(got, r.Header.Get("Authorization"))
 					_, _ = io.WriteString(w, `{}`)
 				}),
@@ -168,6 +240,30 @@ func TestNewGitHubClient_Anonymous(t *testing.T) {
 }
 func TestGitHubClient_FindRelease(t *testing.T) {
 	ctx := context.Background()
+	t.Run("reject tag before lookup", func(t *testing.T) {
+		c := githubSequence(t, nil)
+		for _, tag := range []string{".", "..", "a/.", "a/../b", "x//y", "/v", "v/",
+			"a\tb", "x\r", "v\n", "\u0081", "\xff"} {
+			for _, draft := range []bool{false, true} {
+				opts := []ReleaseOption{WithReleaseTag(tag), WithReleaseDraft(draft)}
+				for _, lookup := range []func(context.Context, ...ReleaseOption) (*Release, error){
+					c.FindRelease, c.EnsureRelease,
+				} {
+					_, err := lookup(ctx, opts...)
+					if err == nil || !strings.Contains(err.Error(), "tag") {
+						t.Errorf("tag %q, draft %t: %v", tag, draft, err)
+					}
+				}
+			}
+		}
+	})
+	t.Run("whole tag escaped once", func(t *testing.T) {
+		c := githubSequence(t, []apiStep{{method: "GET", body: `{"id":1}`,
+			path: releasePath + "/tags/v1%2Fx%20%23%3F%25"}})
+		if _, err := c.FindRelease(ctx, WithReleaseTag("v1/x #?%")); err != nil {
+			t.Fatal(err)
+		}
+	})
 	c := githubSequence(t, []apiStep{
 		{
 			method: "GET",
@@ -758,6 +854,38 @@ type testRoundTrip func(*http.Request) (*http.Response, error)
 func (f testRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestGitHubClient_request(t *testing.T) {
 	ctx := context.Background()
+	t.Run("payload headers and read-only links", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "empty")
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tt := range []struct{ method, json, file, want string }{
+			{"GET", "", "", ""}, {"DELETE", "", "", ""}, {"POST", "", "", ""},
+			{"PATCH", "{}", "", "application/json"}, {"POST", "{}", "", "application/json"},
+			{"POST", "", file, "application/octet-stream"},
+		} {
+			calls := 0
+			rt := testRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if got := r.Header.Values("Content-Type"); len(got) > 1 ||
+					(len(got) == 0) != (tt.want == "") || r.Header.Get("Content-Type") != tt.want {
+					t.Errorf("%s Content-Type %q, want %q", tt.method, got, tt.want)
+				}
+				return &http.Response{StatusCode: 200, Body: http.NoBody,
+					Header: http.Header{"Link": {`<https://[>; rel="next"`}}}, nil
+			})
+			c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("t"),
+				WithGitHubHTTPClient(&http.Client{Transport: rt}), WithGitHubNoProgressBar(true),
+				WithGitHubBackoff(fastBackoff()), WithGitHubStderr(io.Discard))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.request(ctx, tt.method, c.api, []byte(tt.json), nil, tt.file, 0)
+			if (err != nil) != (tt.method == "GET") || calls != 1 {
+				t.Errorf("%s: %v, calls %d", tt.method, err, calls)
+			}
+		}
+	})
 	var pauses []time.Duration
 	var pauseErr error
 	original := retryWait
@@ -990,41 +1118,60 @@ func TestGitHubClient_request(t *testing.T) {
 	); err == nil {
 		t.Fatal("open failure")
 	}
-	for _, tt := range []struct{ link, current, want string }{
-		{
-			"nonsense",
-			"http://example.test/a",
-			"",
-		}, {
-			`<x>; rel="prev"`,
-			"http://example.test/a",
-			"",
-		},
-		{
-			`<next>; type="json"; rel="next"`,
-			"http://example.test/a",
-			"http://example.test/next",
-		},
-		{
-			`<http://[>; rel="next"`,
-			"http://example.test",
-			"",
-		}, {
-			`<x>; rel="next"`,
-			"http://[",
-			"",
-		},
-	} {
-		if got := nextPage(tt.link, tt.current); got != tt.want {
-			t.Fatalf("nextPage %q", got)
+	t.Run("link grammar", func(t *testing.T) {
+		const host = "https://example.test"
+		base := httptest.NewRequest("GET", host+"/a", nil).URL
+		for _, tt := range []struct{ link, want string }{
+			{"nonsense", ""}, {`<x>; rel="prev"`, ""}, {`<x> rel=next`, ""},
+			{`<next>; type="json"; rel="next"`, host + "/next"},
+			{`<x>; rel=next; flag;`, host + "/x"}, {`<x>; title=; rel=next`, host + "/x"},
+			{`<x>; rel=next; title=old page`, ""}, {`<x>; rel=next; a=b=c`, ""},
+			{`<x>; rel="next"x`, ""}, {`<x>; rel="next\`, ""},
+			{`<x>; rel=next; title=a/b`, ""}, {`<x; rel=next`, ""},
+			{`</a,b;c?q=x,y>; REL = "last NEXT"`, host + "/a,b;c?q=x,y"},
+			{`<?q=%ZZ>; rel=prev, <?q=%2f+%25;x=1>; rel=next`, host + "/a?q=%2f+%25;x=1"},
+			{`</n>; title="a\"b, c\\"; rel="ne\xt"`, host + "/n"},
+			{`</p>; title=a<b, </n>; rel=next`, host + "/n"},
+			{`</p>; title=a"b, </n>; rel="next"`, host + "/n"},
+			{`</p>; title=a="b, </n>; rel="next"`, host + "/n"},
+			{`</p>; x="a"="b, </n>; rel=next`, host + "/n"},
+			{`</p>; ="x, </n>; rel=next`, host + "/n"},
+			{`</p>; =bad; rel=next, </n>; rel=next`, host + "/n"},
+			{`</p>; bad/name=x; rel=next, </n>; rel=next`, host + "/n"},
+			{`</p>; rel=next; bad/name, </n>; rel=next`, host + "/n"},
+			{`</p>; bad name="x, </n>; rel="next"`, host + "/n"},
+			{`</p>; a="x, </q>; b="y, </n>; rel=next`, host + "/n"},
+			{`</a, </b>; x="c, </n>; rel=next`, host + "/n"},
+			{`</p>; x="a\, </n>; rel=next`, host + "/n"},
+			{"</\xff>; rel=next, </n>; rel=next", host + "/n"},
+			{"</p>; \xff=bad; rel=next, </n>; rel=next", host + "/n"},
+			{`<https://EXAMPLE.test:0443/n>; rel=NEXT`, "https://EXAMPLE.test:0443/n"},
+		} {
+			got, err := nextPage([]string{tt.link}, base, base)
+			if err != nil || got != tt.want {
+				t.Errorf("%q: %q, %v; want %q", tt.link, got, err, tt.want)
+			}
 		}
-	}
+		for _, target := range []string{"https://[", "//elsewhere.test/n", "%ZZ",
+			"?cursor=%ZZ", "?q=%", "?q=%0", host + "/n?x=%20&y=%2G", host + "/n?%X0=2",
+			"https://example.test:444/n", "http://example.test/n", // DevSkim: ignore DS137138
+			"blob:https://example.test/id", "ftp://example.test/n", "//user@example.test/n"} {
+			links := []string{"<" + target + ">; rel=next", "</later>; rel=next"}
+			if got, err := nextPage(links, base, base); err == nil || got != "" {
+				t.Errorf("accepted %q: %q, %v", target, got, err)
+			}
+		}
+	})
 	for _, tt := range []struct {
 		name, after string
 		code, calls int
 		pauseErr    error
 		overBudget  bool
 	}{
+		{name: "HTTP date over budget", after: "Wed, 01 Jan 2200 00:00:00 GMT",
+			code: 429, calls: 1, overBudget: true},
+		{name: "seconds overflow", after: "9223372037", code: 403, calls: 1,
+			overBudget: true},
 		{name: "secondary 403", after: "60", code: 403, calls: 2},
 		{name: "secondary 429", after: "60", code: 429, calls: 2},
 		{name: "pause canceled", after: "60", code: 403, calls: 1,
@@ -1363,42 +1510,210 @@ func TestGitHubClient_UploadRetry(t *testing.T) {
 	}
 }
 func Test_githubRateLimit(t *testing.T) {
-	reset := time.Now().Add(time.Hour).Unix()
-	type args struct {
-		h http.Header
-	}
-	tests := []struct {
-		name  string
-		args  args
-		want  bool
-		want1 time.Duration
+	oldNow, oldWait := githubNow, retryWait
+	t.Cleanup(func() { githubNow, retryWait = oldNow, oldWait })
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	githubNow = func() time.Time { return now }
+	future := now.Add(time.Minute)
+	date := future.Format(http.TimeFormat)
+	reset := fmt.Sprint(future.Unix())
+	const longest = time.Duration(1<<63 - 1)
+	for _, tt := range []struct {
+		after, remaining, reset string
+		limited                 bool
+		wait                    time.Duration
 	}{
-		{name: "not limited", args: args{http.Header{"X-Ratelimit-Remaining": {"5"}}}},
-		{name: "secondary", args: args{http.Header{"Retry-After": {"60"},
-			"X-Ratelimit-Remaining": {"5"}}}, want: true, want1: time.Minute},
-		{name: "unparsable retry after", args: args{http.Header{"Retry-After": {"soon"}}},
-			want: true},
-		{name: "exhausted", args: args{http.Header{"X-Ratelimit-Remaining": {"0"},
-			"X-Ratelimit-Reset": {fmt.Sprint(reset)}}}, want: true,
-			want1: time.Until(time.Unix(reset, 0))},
-		{name: "exhausted without reset", args: args{http.Header{
-			"X-Ratelimit-Remaining": {"0"}}}, want: true,
-			want1: time.Until(time.Unix(0, 0))},
+		{"", "5", "", false, 0}, {"60", "5", "", true, time.Minute},
+		{"soon", "", "", false, 0}, {"soon", "0", reset, true, time.Minute},
+		{"0\u00a0", "0", reset, true, time.Minute},
+		{"\u00a0" + date, "5", "", false, 0},
+		{"", "\u00a0" + "0", reset, false, 0}, {"", "0\u00a0", reset, false, 0},
+		{"", "0", "\u00a0" + reset, true, 0}, {"", "0", reset + "\u00a0", true, 0},
+		{"", "\t0 ", " " + reset + "\t", true, time.Minute},
+		{"0", "0", reset, true, 0}, {now.Format(http.TimeFormat), "0", reset, true, 0},
+		{date, "0", "0", true, time.Minute}, {"", " 0 ", reset, true, time.Minute},
+		{"", "0", "", true, 0}, {"", "0", "-5", true, 0}, {"", "0", "past", true, 0},
+		{"", "0", "123", true, 0}, {"", "0", "18446744073709551615", true, longest},
+		{"", "0", "9223371974719179008", true, longest},
+		{"", "0", "999999999999999999999", true, longest},
+		{"", "0", fmt.Sprint(now.Unix() + 9223372036), true, 9223372036 * time.Second},
+		{"", "0", fmt.Sprint(now.Unix() + 9223372037), true, longest},
+	} {
+		h := http.Header{"Retry-After": {tt.after}, "X-Ratelimit-Remaining": {tt.remaining},
+			"X-Ratelimit-Reset": {tt.reset}}
+		got, wait := githubRateLimit(h)
+		if got != tt.limited || wait != tt.wait {
+			t.Errorf("%v: got %t, %s; want %t, %s", h, got, wait, tt.limited, tt.wait)
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, got1 := githubRateLimit(tt.args.h)
-			if got != tt.want {
-				t.Errorf("githubRateLimit() got = %v, want %v", got, tt.want)
+	for _, tt := range []struct {
+		after, remaining, reset string
+		code, calls             int
+	}{
+		{date, "", "", 429, 2}, {"soon", "0", reset, 403, 2},
+		{"0\u00a0", "0", reset, 403, 2}, {"", "0\u00a0", reset, 403, 1},
+		{"Tue, 22 Dec 2026 12:00:00.500 GMT", "", "", 403, 1},
+		{"Tue, 22 Dec 2026 12:00:00,500 GMT", "0", reset, 403, 2},
+		{"soon", "5", "", 403, 1}, {"", "0", "18446744073709551615", 403, 1},
+	} {
+		t.Run(fmt.Sprintf("%d %s %s", tt.code, tt.after, tt.reset), func(t *testing.T) {
+			body := strings.NewReader("slow down")
+			calls, clocks, waits := 0, 0, 0
+			githubNow = func() time.Time {
+				clocks++
+				if body.Len() != 0 {
+					t.Error("clock read before error body")
+				}
+				return now
 			}
-			// Reset-based waits shrink while the test runs.
-			if got1 > tt.want1 || got1 < tt.want1-time.Minute {
-				t.Errorf("githubRateLimit() got1 = %v, want %v", got1, tt.want1)
+			retryWait = func(_ context.Context, d time.Duration) error {
+				waits++
+				if d != time.Minute+time.Millisecond {
+					t.Errorf("delay %s", d)
+				}
+				return nil
+			}
+			rt := testRoundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls > 1 {
+					return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+				}
+				h := http.Header{"Retry-After": {tt.after}, "X-Ratelimit-Reset": {tt.reset},
+					"X-Ratelimit-Remaining": {tt.remaining}}
+				return &http.Response{StatusCode: tt.code, Header: h, Body: io.NopCloser(body)}, nil
+			})
+			var stderr bytes.Buffer
+			backoff := fastBackoff()
+			backoff.MaxRetriesTime = 2 * time.Minute
+			c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+				WithGitHubHTTPClient(&http.Client{Transport: rt}), WithGitHubBackoff(backoff),
+				WithGitHubStderr(&stderr))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = c.CheckRepository(context.Background())
+			if calls != tt.calls || clocks != 1 || waits != tt.calls-1 {
+				t.Errorf("calls %d, clocks %d, waits %d", calls, clocks, waits)
+			}
+			if tt.calls == 1 {
+				if !isGitHubStatus(err, tt.code) {
+					t.Errorf("status: %v", err)
+				}
+			} else if err != nil || !strings.Contains(stderr.String(), "sleep 1m0.001s,") {
+				t.Errorf("err %v, log %q", err, stderr.String())
 			}
 		})
 	}
 }
 func Test_getPages(t *testing.T) {
+	t.Run("next after redirect", func(t *testing.T) {
+		mux := http.NewServeMux()
+		const renamed = "/repositories/1/releases"
+		mux.HandleFunc(renamed, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery == "page=2" {
+				_, _ = io.WriteString(w, `[{"id":2}]`)
+				return
+			}
+			w.Header().Add("Link", `</prev>; rel=prev`)
+			w.Header().Add("Link", `<?page=2>; title="a,b;c"; REL="last NEXT"`)
+			_, _ = io.WriteString(w, `[{"id":1}]`)
+		})
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery != "per_page=100" {
+				http.NotFound(w, r)
+				return
+			}
+			http.Redirect(w, r, renamed, http.StatusMovedPermanently)
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+		c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("t"),
+			WithGitHubAPIBaseURL(srv.URL), WithGitHubBackoff(BackoffOptions{MaxRetriesTime: -1}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListAssets(context.Background(), WithAssetRelease(1))
+		if err != nil || len(got) != 2 || got[0].ID != 1 || got[1].ID != 2 {
+			t.Fatalf("assets %+v, error %v", got, err)
+		}
+	})
+	t.Run("origin before redirect", func(t *testing.T) {
+		otherHandler := func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/rename" || r.Header.Get("Authorization") != "" {
+				t.Errorf("unexpected request at %s or leaked credentials", r.URL.Path)
+			}
+			w.Header().Set("Link", `</page>; rel="next"`)
+			_, _ = io.WriteString(w, `[]`)
+		}
+		other := httptest.NewServer(http.HandlerFunc(otherHandler))
+		defer other.Close()
+		for _, redirect := range []bool{false, true} {
+			handler := func(w http.ResponseWriter, r *http.Request) {
+				if redirect {
+					http.Redirect(w, r, other.URL+"/rename", http.StatusMovedPermanently)
+					return
+				}
+				w.Header().Set("Link", "<"+other.URL+`/page>; rel="next"`)
+				_, _ = io.WriteString(w, `[]`)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(handler))
+			t.Cleanup(srv.Close)
+			c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("t"),
+				WithGitHubAPIBaseURL(srv.URL), WithGitHubBackoff(fastBackoff()),
+				WithGitHubStderr(io.Discard))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := c.ListAssets(context.Background(), WithAssetRelease(1))
+			if err == nil || !strings.Contains(err.Error(), "next") || got != nil {
+				t.Errorf("redirect %t: got %+v, error %v", redirect, got, err)
+			}
+		}
+	})
+	t.Run("next entries", func(t *testing.T) {
+		for _, link := range []string{`</n>; rel=next`, `</n>; REL="last next"`,
+			`</n>; title="a,b;c"; rel="next"`, `</old>; title=a/b; rel="next", </n>; rel=next`,
+			`</old>; x="broken, </n>; rel=next`, "</old>; x=\"\xff\"; rel=next, </n>; rel=next"} {
+			c := githubSequence(t, []apiStep{
+				{method: "GET", path: releasePath, body: `[1]`, link: link},
+				{method: "GET", path: "/n", body: `[2]`},
+			})
+			items, err := getPages[int](context.Background(), c, c.endpoint(""))
+			if err != nil || !reflect.DeepEqual(items, []int{1, 2}) {
+				t.Errorf("%q: %v, %v", link, items, err)
+			}
+		}
+	})
+	t.Run("bad query stops pagination", func(t *testing.T) {
+		calls := 0
+		rt := testRoundTrip(func(*http.Request) (*http.Response, error) {
+			calls++
+			link := `<?cursor=private%ZZ>; rel=next, </good>; rel=next`
+			return &http.Response{StatusCode: 200, Header: http.Header{"Link": {link}},
+				Body: io.NopCloser(strings.NewReader(`[{"id":1}]`))}, nil
+		})
+		c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+			WithGitHubHTTPClient(&http.Client{Transport: rt}), WithGitHubBackoff(fastBackoff()),
+			WithGitHubStderr(io.Discard))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListAssets(context.Background(), WithAssetRelease(1))
+		if err == nil || !strings.Contains(err.Error(), "next") || calls != 1 ||
+			got != nil || strings.Contains(err.Error(), "private") {
+			t.Errorf("calls %d, assets %+v, error %v", calls, got, err)
+		}
+	})
+	t.Run("bad next stops draft lookup", func(t *testing.T) {
+		c := githubSequence(t, []apiStep{{method: "GET", path: releasePath + "?per_page=100",
+			body: `[{"id":1,"tag_name":"v","draft":true}]`,
+			link: `<https://[>; rel="next", </good>; rel=next`}})
+		rel, err := c.FindRelease(context.Background(), WithReleaseTag("v"),
+			WithReleaseDraft(true))
+		if err == nil || rel != nil {
+			t.Errorf("partial result %+v, error %v", rel, err)
+		}
+	})
 	type args struct {
 		ctx   context.Context
 		steps []apiStep
@@ -1451,6 +1766,24 @@ func Test_getPages(t *testing.T) {
 }
 
 func TestGitHubClient_CheckRepository(t *testing.T) {
+	t.Run("credentials in next", func(t *testing.T) {
+		calls := 0
+		rt := testRoundTrip(func(*http.Request) (*http.Response, error) {
+			calls++
+			link := `<https://private@api.github.com/n>; rel=next`
+			return &http.Response{StatusCode: 200, Body: http.NoBody,
+				Header: http.Header{"Link": {link}}}, nil
+		})
+		c, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubAnonymous(true),
+			WithGitHubHTTPClient(&http.Client{Transport: rt}), WithGitHubBackoff(fastBackoff()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.CheckRepository(context.Background())
+		if err == nil || strings.Contains(err.Error(), "private") || calls != 1 {
+			t.Errorf("error %v, requests %d", err, calls)
+		}
+	})
 	type args struct {
 		ctx   context.Context
 		steps []apiStep
@@ -1701,8 +2034,6 @@ func TestGitHubClient_releaseAsset(t *testing.T) {
 			errSub: "fetch release metadata: GitHub API 404: nope"},
 		{name: "invalid json", api: srv.URL + "/bad-json",
 			errSub: "fetch release metadata: decode GitHub response"},
-		{name: "bad url", api: "ht!tp://invalid-url-with-spaces and stuff",
-			errSub: "fetch release metadata: create GitHub request"},
 		{name: "transport error", api: closed.URL,
 			errSub: "fetch release metadata: GitHub request"},
 	}

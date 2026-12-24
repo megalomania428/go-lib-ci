@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -304,11 +305,34 @@ func (b *stallBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// retryAfter reads Retry-After as strconv.Atoi reads seconds; text that is not a
-// number gives no wait.
-func retryAfter(value string) time.Duration {
-	seconds, _ := strconv.Atoi(value)
-	return time.Duration(seconds) * time.Second
+// decimalSeconds checks the whole field: ParseUint can overflow before seeing junk.
+func decimalSeconds(text string) (uint64, bool) {
+	if text == "" || strings.Trim(text, "0123456789") != "" {
+		return 0, false
+	}
+	// On overflow ParseUint returns MaxUint64, which exceeds any retry budget.
+	seconds, _ := strconv.ParseUint(text, 10, 64)
+	return seconds, true
+}
+
+// retryAfter distinguishes a valid zero delay from a missing or invalid field.
+func retryAfter(value string, now time.Time) (time.Duration, bool) {
+	text := strings.Trim(value, " \t")
+	if seconds, ok := decimalSeconds(text); ok {
+		if seconds > math.MaxInt64/uint64(time.Second) {
+			return math.MaxInt64, true
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	// ParseTime accepts fractional seconds, but HTTP dates do not.
+	if strings.ContainsAny(text[strings.LastIndexByte(text, ':')+1:], ".,") {
+		return 0, false
+	}
+	deadline, err := http.ParseTime(text)
+	if err != nil {
+		return 0, false
+	}
+	return max(0, deadline.Sub(now)), true
 }
 
 // errorBodyLimit bounds the part of an error body kept for the error message.

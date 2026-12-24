@@ -671,6 +671,32 @@ func TestFetchGitHubReleaseNoRetryOnClientError(t *testing.T) {
 // TestFetchGitHubReleaseEscapesTag checks that a tag with "/" and "#" reaches the
 // API as one escaped path segment.
 func TestFetchGitHubReleaseEscapesTag(t *testing.T) {
+	t.Run("invalid tag before mkdir or fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "asset"), []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		h := &http.Client{Transport: testRoundTrip(func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+		})}
+		missing := filepath.Join(dir, "new")
+		for _, dest := range []string{missing, dir} {
+			for _, tag := range []string{"..", "v1//x", "x/../y", "a\x7f", "\xff"} {
+				path, err := FetchGitHubRelease(context.Background(), FetchOptions{
+					Repo: "o/r", Tag: tag, AssetName: "asset", DestDir: dest,
+					HTTPClient: h, FallbackToExisting: true, Stderr: io.Discard,
+				})
+				if err == nil || !strings.Contains(err.Error(), "tag") || path != "" {
+					t.Errorf("tag %q: path %q, err %v", tag, path, err)
+				}
+			}
+		}
+		if _, err := os.Stat(missing); !os.IsNotExist(err) || calls != 0 {
+			t.Errorf("stat = %v, requests = %d", err, calls)
+		}
+	})
 	payload := []byte("tagged")
 	srv, _ := lookupServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.EscapedPath() != "/repos/o/r/releases/tags/v1%2Fx%23y" {

@@ -10,13 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // releaseProgressBar allows tests to inspect the final upload error.
@@ -73,6 +76,12 @@ func (e *GitHubAPIError) Error() string {
 }
 
 // GitHubClient publishes and downloads releases using net/http.
+// A 429 or rate-limited 403 adds Retry-After (seconds or HTTP date) to backoff.
+// An invalid value falls back to the reset time of an exhausted quota.
+//
+// Successful API GETs check the first next link before reading the body. An invalid
+// next URL, credentials in it or a different origin from the request cause an error.
+// Requests without a payload omit Content-Type.
 type GitHubClient struct {
 	repo, token, api, upload string
 	http                     *http.Client
@@ -85,12 +94,14 @@ type GitHubClient struct {
 // GitHubOption configures NewGitHubClient.
 type GitHubOption func(*GitHubClient)
 
-// WithGitHubRepo sets the required owner/name repository.
+// WithGitHubRepo sets owner/name. Both parts accept ASCII letters, digits, dots,
+// underscores and hyphens, but neither can be empty, "." or "..".
 func WithGitHubRepo(ownerName string) GitHubOption {
 	return func(c *GitHubClient) { c.repo = ownerName }
 }
 
-// WithGitHubToken sets the required API token.
+// WithGitHubToken sets the API token. Surrounding whitespace is stripped; a blank
+// token counts as missing. Invalid HTTP header values fail at construction.
 func WithGitHubToken(token string) GitHubOption {
 	return func(c *GitHubClient) { c.token = token }
 }
@@ -131,7 +142,46 @@ func WithGitHubStderr(w io.Writer) GitHubOption {
 	return func(c *GitHubClient) { c.stderr = w }
 }
 
-// NewGitHubClient validates options without making any requests.
+func validRepoPart(part string) bool {
+	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	return validSegment(part) && strings.Trim(part, letters+"0123456789._-") == ""
+}
+
+func validReleaseTag(tag string) bool {
+	for part := range strings.SplitSeq(tag, "/") {
+		if !validSegment(part) {
+			return false
+		}
+	}
+	return true
+}
+
+// net/url accepts empty hosts and ports that the transport cannot dial.
+func validGitHubURL(u *url.URL) bool {
+	host := u.Hostname()
+	if (u.Scheme != "http" && u.Scheme != "https") || host == "" || u.User != nil {
+		return false
+	}
+	if strings.HasPrefix(u.Host, "[") || strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return false
+		}
+	}
+	if port := u.Port(); port != "" {
+		_, err := strconv.ParseUint(port, 10, 16)
+		return err == nil
+	}
+	return true
+}
+
+func validGitHubBase(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && validGitHubURL(u) && !strings.ContainsAny(raw, "?#")
+}
+
+// NewGitHubClient validates options without making any requests. The REST and upload
+// bases must be HTTP(S) URLs with a host and no credentials, query or fragment.
+// A path prefix is allowed.
 func NewGitHubClient(opts ...GitHubOption) (*GitHubClient, error) {
 	c := &GitHubClient{api: defaultAPIBaseURL, upload: "https://uploads.github.com",
 		http: newAPIHTTPClient(), stderr: os.Stderr}
@@ -141,12 +191,24 @@ func NewGitHubClient(opts ...GitHubOption) (*GitHubClient, error) {
 	if c.repo == "" {
 		return nil, fmt.Errorf("NewGitHubClient: repo: %w", ErrMissingOption)
 	}
-	parts := strings.Split(c.repo, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	owner, name, _ := strings.Cut(c.repo, "/")
+	if !validRepoPart(owner) || !validRepoPart(name) {
 		return nil, fmt.Errorf("GitHub repository must be owner/name: %q", c.repo)
 	}
-	if !c.anonymous && strings.TrimSpace(c.token) == "" {
+	if !validGitHubBase(c.api) {
+		return nil, errors.New("NewGitHubClient: invalid API base URL")
+	}
+	if !validGitHubBase(c.upload) {
+		return nil, errors.New("NewGitHubClient: invalid upload base URL")
+	}
+	c.token = strings.TrimSpace(c.token)
+	if !c.anonymous && c.token == "" {
 		return nil, fmt.Errorf("NewGitHubClient: token: %w", ErrMissingOption)
+	}
+	for i := 0; i < len(c.token); i++ {
+		if b := c.token[i]; b == 0x7f || (b < ' ' && b != '\t') {
+			return nil, errors.New("NewGitHubClient: invalid token header value")
+		}
 	}
 	if c.http == nil {
 		c.http = newAPIHTTPClient()
@@ -170,7 +232,9 @@ type releaseConfig struct {
 // ReleaseOption configures release operations.
 type ReleaseOption func(*releaseConfig)
 
-// WithReleaseTag sets the required tag for lookup or creation.
+// WithReleaseTag sets a tag for lookup or creation. Each slash-separated part must
+// be nonempty UTF-8 without control characters and cannot be "." or "..". The entire
+// tag is escaped as one URL segment for published release lookups.
 func WithReleaseTag(tag string) ReleaseOption {
 	return func(c *releaseConfig) { c.tag = tag }
 }
@@ -217,7 +281,8 @@ func (c *GitHubClient) setHeaders(req *http.Request, accept string) {
 }
 
 // CheckRepository confirms that the repository exists and is readable with the client
-// credentials; any unsuccessful response, including 404 and 403, is an error.
+// credentials. It checks status and next links but ignores the successful body.
+// Any unsuccessful response, including 404 and 403, is an error.
 func (c *GitHubClient) CheckRepository(ctx context.Context) error {
 	_, err := c.request(ctx, http.MethodGet, c.api+"/repos/"+c.repo, nil, nil, "", 0)
 	if err != nil {
@@ -232,6 +297,9 @@ func (c *GitHubClient) FindRelease(ctx context.Context,
 	r := releaseOptions(opts)
 	if r.tag == "" {
 		return nil, fmt.Errorf("FindRelease: tag: %w", ErrMissingOption)
+	}
+	if !validReleaseTag(r.tag) {
+		return nil, errors.New("FindRelease: invalid tag")
 	}
 	if !r.draft {
 		var rel Release
@@ -372,7 +440,9 @@ func assetOptions(opts []AssetOption) *assetConfig {
 	return c
 }
 
-// ListAssets follows Link pagination for a release's assets.
+// ListAssets follows Link pagination for a release's assets. Relative next links
+// use the response URL after redirects but must stay on the original origin.
+// Broken link entries are skipped; an invalid next URL fails the whole listing.
 func (c *GitHubClient) ListAssets(ctx context.Context,
 	opts ...AssetOption) ([]Asset, error) {
 	a := assetOptions(opts)
@@ -502,7 +572,9 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 				return &stopRetry{fmt.Errorf("create GitHub request: %w", err)}
 			}
 			c.setHeaders(req, githubAcceptV3)
-			req.Header.Set("Content-Type", "application/json")
+			if len(payload) > 0 {
+				req.Header.Set("Content-Type", "application/json")
+			}
 			if file != "" {
 				f, openErr := os.Open(file)
 				if openErr != nil {
@@ -551,6 +623,16 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 				}
 				return &stopRetry{api}
 			}
+			if method == http.MethodGet {
+				base := req.URL
+				if resp.Request != nil && resp.Request.URL != nil {
+					base = resp.Request.URL
+				}
+				next, err = nextPage(resp.Header.Values("Link"), base, req.URL)
+				if err != nil {
+					return &stopRetry{err}
+				}
+			}
 			if out != nil {
 				if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 					err = fmt.Errorf("decode GitHub response: %w", err)
@@ -560,44 +642,179 @@ func (c *GitHubClient) request(ctx context.Context, method, u string, payload []
 					return err
 				}
 			}
-			next = nextPage(resp.Header.Get("Link"), u)
 			return nil
 		})
 	return next, err
 }
 
+var githubNow = time.Now
+
 // githubRateLimit reports a primary or secondary rate limit and the wait GitHub requests.
 func githubRateLimit(h http.Header) (bool, time.Duration) {
-	if after := h.Get("Retry-After"); after != "" {
-		return true, retryAfter(after)
+	now := githubNow()
+	if delay, ok := retryAfter(h.Get("Retry-After"), now); ok {
+		return true, delay
 	}
-	if h.Get("X-RateLimit-Remaining") != "0" {
+	if strings.Trim(h.Get("X-RateLimit-Remaining"), " \t") != "0" {
 		return false, 0
 	}
-	reset, _ := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
-	return true, time.Until(time.Unix(reset, 0))
+	reset, ok := decimalSeconds(strings.Trim(h.Get("X-RateLimit-Reset"), " \t"))
+	if !ok {
+		return true, 0
+	}
+	// Bound the timestamp before conversion: time.Unix itself may overflow.
+	if reset > uint64(now.Add(math.MaxInt64).Unix()) {
+		return true, math.MaxInt64
+	}
+	return true, max(0, time.Unix(int64(reset), 0).Sub(now))
 }
-func nextPage(link, current string) string {
-	for _, part := range strings.Split(link, ",") {
-		fields := strings.Split(part, ";")
-		if len(fields) < 2 {
-			continue
-		}
-		for _, field := range fields[1:] {
-			if strings.TrimSpace(field) != `rel="next"` {
-				continue
-			}
-			raw := strings.Trim(strings.TrimSpace(fields[0]), "<>")
-			base, err := url.Parse(current)
-			if err != nil {
-				return ""
-			}
-			next, err := url.Parse(raw)
-			if err != nil {
-				return ""
-			}
-			return base.ResolveReference(next).String()
+
+const linkSpace = " \t\r\n\v\f"
+
+func linkToken(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		strings.IndexByte("!#$%&'*+-.^_`|~", b) >= 0
+}
+
+func linkQuoteEnd(s string) int {
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
 		}
 	}
-	return ""
+	return -1
+}
+
+// Only a leading angle bracket or a quote after a parameter name and its first
+// equals sign can protect a separator. An unmatched opener must not hide a neighbor.
+func linkParts(s string, sep byte) []string {
+	const (
+		start = iota
+		param
+		name
+		afterName
+		value
+		other
+	)
+	var parts []string
+	from, at := 0, start
+	lastAngle := strings.LastIndexByte(s, '>')
+	quotes := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch {
+		case b == sep:
+			parts = append(parts, s[from:i])
+			from, at = i+1, start
+		case b == ';':
+			at = param
+		case strings.IndexByte(linkSpace, b) >= 0:
+			if at == name {
+				at = afterName
+			}
+		case b == '<' && at == start && i < lastAngle:
+			i += strings.IndexByte(s[i:], '>')
+			at = other
+		case b == '"' && at == value && quotes:
+			if end := linkQuoteEnd(s[i:]); end >= 0 {
+				i += end
+			} else {
+				// No more unescaped quotes: avoid scanning this suffix twice.
+				quotes = false
+			}
+			at = other
+		case at <= name && linkToken(b):
+			at = name
+		case (at == name || at == afterName) && b == '=':
+			at = value
+		default:
+			at = other
+		}
+	}
+	return append(parts, s[from:])
+}
+
+func linkValue(s string) (string, bool) {
+	if !strings.HasPrefix(s, `"`) {
+		for i := 0; i < len(s); i++ {
+			if !linkToken(s[i]) {
+				return "", false
+			}
+		}
+		return s, true
+	}
+	if linkQuoteEnd(s) != len(s)-1 {
+		return "", false
+	}
+	var text strings.Builder
+	for i := 1; i < len(s)-1; i++ {
+		if s[i] == '\\' {
+			i++
+		}
+		text.WriteByte(s[i])
+	}
+	return text.String(), true
+}
+
+func nextTarget(item string) (string, bool) {
+	item = strings.Trim(item, linkSpace)
+	if !strings.HasPrefix(item, "<") || !utf8.ValidString(item) {
+		return "", false
+	}
+	target, rest, ok := strings.Cut(item[1:], ">")
+	rest = strings.Trim(rest, linkSpace)
+	if !ok || !strings.HasPrefix(rest, ";") {
+		return "", false
+	}
+	next := false
+	for _, part := range linkParts(rest[1:], ';') {
+		key, raw, assigned := strings.Cut(part, "=")
+		key = strings.Trim(key, linkSpace)
+		if assigned && key == "" {
+			return "", false
+		}
+		for i := 0; i < len(key); i++ {
+			if !linkToken(key[i]) {
+				return "", false
+			}
+		}
+		value, valid := linkValue(strings.Trim(raw, linkSpace))
+		if !valid {
+			return "", false
+		}
+		if asciiLower(key) == "rel" {
+			for _, rel := range strings.FieldsFunc(value, func(r rune) bool {
+				return strings.ContainsRune(linkSpace, r)
+			}) {
+				if asciiLower(rel) == "next" {
+					next = true
+				}
+			}
+		}
+	}
+	return target, next
+}
+
+func nextPage(links []string, base, origin *url.URL) (string, error) {
+	for _, field := range links {
+		for _, item := range linkParts(field, ',') {
+			target, ok := nextTarget(item)
+			if !ok {
+				continue
+			}
+			u, err := base.Parse(target)
+			if err != nil || !validGitHubURL(u) || !sameOrigin(origin, u) {
+				return "", errors.New("invalid or cross-origin GitHub next page link")
+			}
+			// Parse leaves query escapes unchecked. Keep the original query intact.
+			if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+				return "", errors.New("invalid query in GitHub next page link")
+			}
+			return u.String(), nil
+		}
+	}
+	return "", nil
 }
