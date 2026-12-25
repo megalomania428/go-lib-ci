@@ -248,7 +248,7 @@ func applyDownloadDefaults(opts *DownloadOptions) {
 //
 // A digest mismatch of a file downloaded from the first byte is not retried unless
 // its partial file cannot be removed. After a resume or a 416 reply the download
-// starts over while ctx and MaxRetriesTime allow.
+// is retried while ctx and MaxRetriesTime allow.
 //
 // Error texts omit the user info, query and fragment of the URL, which may carry
 // credentials; the quoted body is the server's own.
@@ -257,8 +257,10 @@ func applyDownloadDefaults(opts *DownloadOptions) {
 // last failure it did not cause, and keeps the partial file unless a 206 or 416
 // reply did not fit.
 //
-// Under cancellation too, a digest mismatch is the error and removes the partial
-// file when it can.
+// Under cancellation too, a digest mismatch of a file downloaded from the first
+// byte is the error unless its partial file cannot be removed; any other mismatch
+// is the last failure wrapped by the context error. The partial file is removed
+// when it can be.
 func FetchURL(ctx context.Context, url, dest string, opts DownloadOptions) (string,
 	error) {
 	if url == "" {
@@ -572,14 +574,14 @@ func publish(
 			mismatch := fmt.Errorf(
 				"%w: expected %s, received %s", errDigestMismatch, opts.WantDigest, got,
 			)
-			// A partial file that is still there would be resumed, so retry unless
-			// the call is canceled.
+			// A partial file that is still there would be resumed, so retry.
 			if err := dropPart(part); err != nil {
-				return &retryUnlessCanceled{fmt.Errorf("%w; %w", mismatch, err)}
+				return fmt.Errorf("%w; %w", mismatch, err)
 			}
-			// Another attempt starts over, but a canceled call ends with the mismatch.
+			// The old part may come from another version of the file, so another
+			// attempt starts over.
 			if resumed {
-				return &retryUnlessCanceled{mismatch}
+				return mismatch
 			}
 			return &stopRetry{mismatch}
 		}

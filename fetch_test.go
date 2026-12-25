@@ -2457,18 +2457,21 @@ func (f *cancelWriteFile) Write([]byte) (int, error) {
 }
 
 // TestFetchURLCancelBeforeRename checks that a cancellation after the body is
-// returned instead of publishing the file, that a digest mismatch stays the error,
+// returned instead of publishing the file, that a mismatch of a fresh download stays
+// the error while one after a resume or a 416 reply comes with the cancellation,
 // and that only a mismatching partial file is dropped.
 func TestFetchURLCancelBeforeRename(t *testing.T) {
 	payload := []byte("canceled payload")
 	tests := []struct {
-		name, digest               string
-		keepPart, failSync, resume bool
+		name, digest                      string
+		keepPart, failSync, resume, whole bool
 	}{
 		{name: "without digest", keepPart: true},
 		{name: "mismatching digest", digest: strings.Repeat("0", 64)},
 		{name: "mismatching digest after a resume", digest: strings.Repeat("0", 64),
 			resume: true},
+		{name: "mismatching digest after a 416", digest: strings.Repeat("0", 64),
+			whole: true},
 		{name: "failing Sync", keepPart: true, failSync: true},
 	}
 	for _, tt := range tests {
@@ -2492,20 +2495,53 @@ func TestFetchURLCancelBeforeRename(t *testing.T) {
 				// A digest lets the call resume the partial file of an earlier one.
 				seedPart(t, dest, payload[:4], 0o600)
 			}
-			_, err := FetchURL(ctx, srv.URL, dest, opts)
-			// A digest mismatch is a permanent failure, which beats the cancellation.
-			if tt.digest != "" {
+			if tt.whole {
+				// A partial file as long as the payload gets a 416 whose body is never read,
+				// so the cancellation comes with the reply.
+				seedPart(t, dest, bytes.Repeat([]byte("x"), len(payload)), 0o600)
+				base := srv.Client().Transport
+				opts.HTTPClient = &http.Client{Transport: testRoundTrip(
+					func(r *http.Request) (*http.Response, error) {
+						resp, err := base.RoundTrip(r)
+						cancel()
+						return resp, err
+					})}
+			}
+			if tt.resume || tt.whole {
+				// A file already in place must neither come back nor change.
+				if err := os.WriteFile(dest, []byte("old"), 0o644); err != nil {
+					t.Fatalf("seed dest: %v", err)
+				}
+			}
+			path, err := FetchURL(ctx, srv.URL, dest, opts)
+			switch {
+			case tt.resume || tt.whole:
+				// A mismatch that another attempt would retry is the last failure.
+				want := "context canceled (last error: digest mismatch: "
+				got := fmt.Sprint(err)
+				if path != "" || !errors.Is(err, context.Canceled) ||
+					!errors.Is(err, errDigestMismatch) || !strings.HasPrefix(got, want) {
+					t.Fatalf("FetchURL = %q, %v; want \"\" and %q", path, err, want)
+				}
+			case tt.digest != "":
+				// A fresh mismatch is a permanent failure, which beats the cancellation.
 				if err == nil || errors.Is(err, context.Canceled) ||
 					!strings.Contains(err.Error(), "digest mismatch") {
 					t.Fatalf("FetchURL error = %v, want the digest mismatch", err)
 				}
-			} else if !errors.Is(err, context.Canceled) {
-				t.Fatalf("FetchURL error = %v, want context.Canceled", err)
+			default:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("FetchURL error = %v, want context.Canceled", err)
+				}
 			}
 			if got := rec.seen(); len(got) != 1 {
 				t.Errorf("requests = %d, want 1", len(got))
 			}
-			assertAbsent(t, dest)
+			if tt.resume || tt.whole {
+				assertFile(t, dest, []byte("old"))
+			} else {
+				assertAbsent(t, dest)
+			}
 			if !tt.keepPart {
 				assertAbsent(t, partPath(dest))
 				return
@@ -2792,10 +2828,10 @@ func Test_downloadOncePartialCannotBeDropped(t *testing.T) {
 		opts.HTTPClient = eofHookClient(srv, func() { _ = os.Chmod(dir, 0o500) })
 		err := callDownloadOnce(context.Background(), &opts, srv.URL, dest)
 		var stop *stopRetry
-		var keep *retryUnlessCanceled
-		if err == nil || !strings.Contains(err.Error(), "digest mismatch") ||
+		// errors.Is must still find the mismatch once Retry wraps it in a cancellation.
+		if !errors.Is(err, errDigestMismatch) ||
 			!strings.Contains(err.Error(), "remove partial file") ||
-			errors.As(err, &stop) || !errors.As(err, &keep) {
+			errors.As(err, &stop) {
 			t.Fatalf("downloadOnce() error = %v, want a retryable mismatch", err)
 		}
 	})

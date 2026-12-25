@@ -1449,6 +1449,44 @@ func TestFetchGitHubReleaseCancellation(t *testing.T) {
 		}
 		assertUnchanged(t, old, []byte("old"))
 	})
+	t.Run("digest mismatch after a resume", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
+			r *http.Request) {
+			if r.URL.Path == "/asset" {
+				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(payload))
+				return
+			}
+			writeRelease(w, r, "asset.bin", "sha256:"+strings.Repeat("0", 64))
+		}))
+		t.Cleanup(srv.Close)
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		// Only the asset body cancels, after its last byte.
+		hook := eofHookClient(srv, cancel).Transport
+		opts.HTTPClient = &http.Client{Transport: testRoundTrip(
+			func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/asset" {
+					return hook.RoundTrip(r)
+				}
+				return srv.Client().Transport.RoundTrip(r)
+			})}
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		// A digest lets the call resume the partial file of an earlier run.
+		part := filepath.Join(opts.DestDir, ".asset.bin.part")
+		if err := os.WriteFile(part, payload[:4], 0o600); err != nil {
+			t.Fatalf("seed part: %v", err)
+		}
+		path, err := FetchGitHubRelease(ctx, opts)
+		if path != "" || !errors.Is(err, context.Canceled) ||
+			!errors.Is(err, errDigestMismatch) {
+			t.Errorf("path %q, err %v, want the cancellation and the digest mismatch",
+				path, err)
+		}
+		assertUnchanged(t, old, []byte("old"))
+		assertAbsent(t, part)
+	})
 	t.Run("after selection", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

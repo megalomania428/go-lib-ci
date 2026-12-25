@@ -420,62 +420,6 @@ func TestRetryCancel(t *testing.T) {
 	}
 }
 
-// TestRetryKeepsMarkedFailure checks that a failure marked to be kept on
-// cancellation is the result of a cancellation at any point before the next attempt.
-func TestRetryKeepsMarkedFailure(t *testing.T) {
-	kept := errors.New("kept")
-	fast := BackoffOptions{MaxRetriesTime: time.Second, BackoffInitial: time.Millisecond,
-		BackoffStep: time.Millisecond, BackoffCap: time.Millisecond}
-	original := retryWait
-	t.Cleanup(func() { retryWait = original })
-	stages := []string{"attempt", "close", "wait", "after wait", "next attempt"}
-	for _, stage := range stages {
-		t.Run(stage, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			retryWait = func(ctx context.Context, _ time.Duration) error {
-				switch stage {
-				case "wait":
-					cancel()
-					return ctx.Err()
-				case "after wait":
-					cancel()
-				}
-				return nil
-			}
-			closer := &cancelCloser{}
-			if stage == "close" {
-				closer.cancel = cancel
-			}
-			calls := 0
-			err := Retry(ctx, RetryOptions{BackoffOptions: fast, Stderr: &bytes.Buffer{},
-				IdleCloser: closer}, func(ctx context.Context) error {
-				calls++
-				if calls == 2 {
-					cancel()
-					return fmt.Errorf("aborted: %w", ctx.Err())
-				}
-				if stage == "attempt" {
-					cancel()
-				}
-				return &retryUnlessCanceled{kept}
-			})
-			if stage == "next attempt" {
-				// The mark ended when the next attempt started.
-				if !errors.Is(err, context.Canceled) || !errors.Is(err, kept) ||
-					calls != 2 {
-					t.Errorf("Retry() = %v after %d calls, want cancellation with %v",
-						err, calls, kept)
-				}
-				return
-			}
-			if err != kept || calls != 1 {
-				t.Errorf("Retry() = %v after %d calls, want %v after 1", err, calls, kept)
-			}
-		})
-	}
-}
-
 // cancelOnUnwrap models cancellation while Retry inspects a completed failure.
 type cancelOnUnwrap struct {
 	error

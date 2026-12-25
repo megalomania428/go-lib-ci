@@ -23,9 +23,9 @@ Partial files:
 Errors:
 
 - An invalid URL, a digest other than 64 hex digits in any case and a negative `ConnectTimeout` or `StallLimit` fail before any request.
-- A digest mismatch of a file downloaded from the first byte is not retried unless its partial file cannot be removed; after a resume the download starts over while the context and `MaxRetriesTime` allow.
+- A digest mismatch of a file downloaded from the first byte is not retried unless its partial file cannot be removed; after a resume or a 416 reply the download is retried while the context and `MaxRetriesTime` allow.
 - An HTTP error status quotes up to 8192 bytes of the response body, and error texts omit the user info, query and fragment of the URL.
-- A cancellation seen before the rename returns the context error, wrapped with the last failure it did not cause. A digest mismatch is returned as is even then.
+- A cancellation seen before the rename returns the context error, wrapped with the last failure it did not cause. A digest mismatch of a file downloaded from the first byte is returned as is even then, unless its partial file cannot be removed.
 
 ## Retries and HTTP
 
@@ -38,7 +38,6 @@ The result of `Retry` once the context is canceled:
 - Success returns nil, and a failure marked as permanent returns as is.
 - Otherwise `Retry` returns `<context error> (last error: <failure>)` with the last failure the cancellation did not cause, even when no budget is left; `errors.Is` finds both.
 - With no such failure it returns the bare context error.
-- The download helpers mark a digest mismatch to be returned as is even then.
 
 `NewHTTPClient` follows at most 10 redirects and, from the first change of origin on, drops `Authorization`, `Proxy-Authorization`, `Cookie` and `X-Vault-Token`. API bases of the GitHub, Vault and Telegram clients follow one rule: HTTP(S) with a host and a valid port, no user info, query or fragment, and no white space, control characters or backslashes anywhere.
 
@@ -223,7 +222,7 @@ Function signatures and exported names of v1.0.8 stay, but an options struct tha
 - `FetchURL`:
   - A negative `ConnectTimeout` or `StallLimit` fails before any request.
   - A partial file is resumed across calls only with `WantDigest`.
-  - A digest mismatch stays the error even if the context is canceled meanwhile.
+  - A digest mismatch of a file downloaded from the first byte stays the error even if the context is canceled meanwhile, unless its partial file cannot be removed.
 - Telegram: token and server URL are checked in `NewTelegramClient`, `errors.As` reaches only the masked `*TelegramAPIError`, and documents must be regular files.
   - A redirect is returned as is, unless the Transport of a custom client follows it.
 - Commands, packages and archives: `WithCommandEnv` with `PATH` decides the lookup of a command name, package names are checked before apt runs, and archives replace the output only after a successful write.

@@ -15,7 +15,7 @@
 //
 // Otherwise a canceled Retry returns the context error wrapped with the last
 // failure the cancellation did not cause, even without budget left, or the bare
-// context error. A digest mismatch of a download stays as is.
+// context error.
 //
 // The progress bar used internally by FetchURL is also available as the public
 // NewProgressBar constructor: callers can wrap any io.Reader or io.Writer with the

@@ -64,11 +64,6 @@ func backoffDelay(attempt int, opts *RetryOptions) time.Duration {
 // stopRetry allows new APIs to short-circuit Retry without changing its public API.
 type stopRetry struct{ error }
 
-// retryUnlessCanceled marks a failure that another attempt may cure. A context
-// canceled before the next attempt starts makes Retry return it as is: the
-// cancellation did not cause it, and nothing is left to retry.
-type retryUnlessCanceled struct{ error }
-
 // retryPause asks Retry to wait a server-requested delay on top of the backoff
 // sleep before the next attempt.
 type retryPause struct {
@@ -89,14 +84,11 @@ var retryWait = waitRetry
 // A failure seen with ctx already canceled returns ctx.Err(), wrapped with the last
 // independent failure if one exists, even when no budget is left.
 //
-// A failure marked to be kept on cancellation returns as is instead, also when ctx
-// is canceled before the next attempt starts.
-//
 // A wait beyond the remaining MaxRetriesTime returns the original error.
 //
 // Otherwise Retry checks ctx before dropping idle connections and again before logging.
 // On cancellation it returns ctx.Err(), wrapping it with the last independent failure
-// if one exists, or the marked last failure as is.
+// if one exists.
 func Retry(
 	ctx context.Context, opts RetryOptions, fn func(context.Context) error,
 ) error {
@@ -109,10 +101,6 @@ func Retry(
 		if err := ctx.Err(); err != nil {
 			return retryCanceled(err, nil, last)
 		}
-		// The mark covers only the time before this attempt starts.
-		if marked, ok := last.(*retryUnlessCanceled); ok {
-			last = marked.error
-		}
 		err := fn(ctx)
 		if err == nil {
 			return nil
@@ -123,13 +111,6 @@ func Retry(
 		var stop *stopRetry
 		if errors.As(err, &stop) {
 			return stop.error
-		}
-		var keep *retryUnlessCanceled
-		if errors.As(err, &keep) {
-			if interrupted != nil {
-				return keep.error
-			}
-			err = keep.error
 		}
 		var pause time.Duration
 		var requested *retryPause
@@ -148,11 +129,6 @@ func Retry(
 			return err
 		}
 		last = err
-		if keep != nil {
-			// The mark stays with the failure until the next attempt, so a cancellation
-			// in between returns it as is.
-			last = keep
-		}
 		if cause := ctx.Err(); cause != nil {
 			return retryCanceled(cause, nil, last)
 		}
@@ -182,10 +158,6 @@ func Retry(
 func retryCanceled(cause, err, last error) error {
 	if err != nil && !errors.Is(err, cause) {
 		last = err
-	}
-	var keep *retryUnlessCanceled
-	if errors.As(last, &keep) {
-		return keep.error
 	}
 	if last == nil {
 		return cause
