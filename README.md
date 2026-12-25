@@ -241,5 +241,5 @@ Function signatures and exported names of v1.0.8 stay, but an options struct tha
 
   ```bash
   git checkout master && git pull
-  git tag -fm $(git branch --sho) v1.0.9 && git push --force origin $(git describe)
+  git tag -fm $(git branch --sho) v1.0.10 && git push --force origin $(git describe)
   ```
