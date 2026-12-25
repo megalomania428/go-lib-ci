@@ -285,11 +285,10 @@ func acquireFileLock(ctx context.Context, path string) (func(), error) {
 			_ = f.Close()
 			return nil, err
 		}
-		select {
-		case <-ctx.Done():
+		// The shared wait of Retry: tests that stub it see the polls too.
+		if err := retryWait(ctx, lockPollInterval); err != nil {
 			_ = f.Close()
-			return nil, ctx.Err()
-		case <-time.After(lockPollInterval):
+			return nil, err
 		}
 	}
 	var once sync.Once

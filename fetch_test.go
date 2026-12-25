@@ -82,7 +82,7 @@ func (r *eofClosesReader) Read(p []byte) (int, error) {
 func callDownloadOnce(
 	ctx context.Context, opts *DownloadOptions, url, dest string,
 ) error {
-	return downloadOnce(ctx, opts, url, dest, partPath(nil, dest))
+	return downloadOnce(ctx, opts, url, dest, partPath(dest))
 }
 
 func Test_downloadOnceSyncError(t *testing.T) {
@@ -679,7 +679,7 @@ func Test_downloadOnceRenameFailure(t *testing.T) {
 		// different errno; the important check is that an error surfaced.
 		t.Logf(`rename error does not contain "rename": %v`, err)
 	}
-	info, err := os.Stat(partPath(nil, dest))
+	info, err := os.Stat(partPath(dest))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("partial file after a failed rename: %v, %v, want mode 0600", info, err)
 	}
@@ -1250,60 +1250,6 @@ func Test_sha256File(t *testing.T) {
 	}
 }
 
-func Test_fileExists(t *testing.T) {
-	dir := t.TempDir()
-	execPath := filepath.Join(dir, "exec")
-	if err := os.WriteFile(execPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatalf("write exec: %v", err)
-	}
-	dataPath := filepath.Join(dir, "data")
-	if err := os.WriteFile(dataPath, []byte("data"), 0o644); err != nil {
-		t.Fatalf("write data: %v", err)
-	}
-	subDir := filepath.Join(dir, "subdir")
-	if err := os.Mkdir(subDir, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	missingPath := filepath.Join(dir, "missing")
-
-	type args struct {
-		path string
-	}
-	tests := []struct {
-		name string
-		args args
-		want bool
-	}{
-		{
-			name: "executable file returns true",
-			args: args{path: execPath},
-			want: true,
-		},
-		{
-			name: "non-executable file returns true",
-			args: args{path: dataPath},
-			want: true,
-		},
-		{
-			name: "directory returns false",
-			args: args{path: subDir},
-			want: false,
-		},
-		{
-			name: "missing path returns false",
-			args: args{path: missingPath},
-			want: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := fileExists(tt.args.path); got != tt.want {
-				t.Errorf("fileExists() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func Test_downloadOnce_ciProgress(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 1024)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1483,7 +1429,7 @@ func Test_downloadResumesFromPartial(t *testing.T) {
 	if ranges[1] != want {
 		t.Errorf("second request Range = %q, want %q", ranges[1], want)
 	}
-	if _, err := os.Stat(partPath(nil, dest)); !os.IsNotExist(err) {
+	if _, err := os.Stat(partPath(dest)); !os.IsNotExist(err) {
 		t.Errorf("partial file must be gone after success, stat err = %v", err)
 	}
 }
@@ -1514,7 +1460,7 @@ func Test_downloadResetsPartialOn200(t *testing.T) {
 	}
 	// Seed a stale partial file that the ignored Range request would otherwise
 	// prepend to the full body.
-	part := partPath(nil, dest)
+	part := partPath(dest)
 	if err := os.WriteFile(part, []byte("STALE-PREFIX"), 0o644); err != nil {
 		t.Fatalf("seed partial: %v", err)
 	}
@@ -1567,7 +1513,7 @@ func Test_downloadNoResumeSingleAttempt(t *testing.T) {
 	if !bytes.Equal(got, payload) {
 		t.Errorf("payload mismatch")
 	}
-	if _, err := os.Stat(partPath(nil, dest)); !os.IsNotExist(err) {
+	if _, err := os.Stat(partPath(dest)); !os.IsNotExist(err) {
 		t.Errorf("no partial file expected, stat err = %v", err)
 	}
 }
@@ -1598,7 +1544,7 @@ func Test_downloadDropsPartialOn416(t *testing.T) {
 		Stderr:         io.Discard,
 		BackoffOptions: BackoffOptions{MaxRetriesTime: -1},
 	}
-	part := partPath(nil, dest)
+	part := partPath(dest)
 	if err := os.WriteFile(part, []byte("already-long-enough"), 0o644); err != nil {
 		t.Fatalf("seed partial: %v", err)
 	}
@@ -1635,7 +1581,7 @@ func Test_partPath(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := partPath(&DownloadOptions{Name: "other"}, tt.dest); got != tt.want {
+			if got := partPath(tt.dest); got != tt.want {
 				t.Errorf("partPath() = %q, want %q", got, tt.want)
 			}
 		})
@@ -1830,7 +1776,7 @@ func fetchOptions(srv *httptest.Server) DownloadOptions {
 // seedPart writes data to the partial file of dest with the given mode.
 func seedPart(t *testing.T, dest string, data []byte, mode os.FileMode) {
 	t.Helper()
-	if err := os.WriteFile(partPath(nil, dest), data, mode); err != nil {
+	if err := os.WriteFile(partPath(dest), data, mode); err != nil {
 		t.Fatalf("seed partial: %v", err)
 	}
 }
@@ -1980,7 +1926,7 @@ func TestFetchURLFileModes(t *testing.T) {
 	opts := fetchOptions(srv)
 	opts.FileMode = 0o640
 	opts.HTTPClient = eofHookClient(srv, func() {
-		if info, err := os.Stat(partPath(nil, dest)); err == nil {
+		if info, err := os.Stat(partPath(dest)); err == nil {
 			partMode = info.Mode().Perm()
 		}
 	})
@@ -2042,7 +1988,7 @@ func Test_downloadOnceContentRange(t *testing.T) {
 					assertFile(t, path, []byte(want))
 				}
 			}
-			check(partPath(nil, dest), tt.wantPart)
+			check(partPath(dest), tt.wantPart)
 			check(dest, tt.wantDest)
 		})
 	}
@@ -2061,7 +2007,7 @@ func TestFetchURLCompletePartialOn416(t *testing.T) {
 		t.Fatalf("FetchURL: %v", err)
 	}
 	assertFile(t, dest, payload)
-	assertAbsent(t, partPath(nil, dest))
+	assertAbsent(t, partPath(dest))
 	want := []string{fmt.Sprintf("bytes=%d-", len(payload))}
 	if got := rec.seen(); !slices.Equal(got, want) {
 		t.Errorf("Range headers = %q, want %q", got, want)
@@ -2082,14 +2028,14 @@ func Test_downloadOnceSyncsCompletePartial(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "sync failed") {
 			t.Fatalf("downloadOnce() error = %v, want the sync error", err)
 		}
-		assertFile(t, partPath(nil, dest), payload)
+		assertFile(t, partPath(dest), payload)
 		assertAbsent(t, dest)
 	})
 	t.Run("a vanished partial file fails the attempt", func(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "gone.bin")
 		seedPart(t, dest, payload, 0o600)
 		srv, _ := fetchServer(t, func(w http.ResponseWriter, _ *http.Request) {
-			_ = os.Remove(partPath(nil, dest))
+			_ = os.Remove(partPath(dest))
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(payload)))
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		})
@@ -2143,7 +2089,7 @@ func TestFetchURLStalePartial(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("FetchURL error = %v, want context.Canceled", err)
 		}
-		assertFile(t, partPath(nil, dest), []byte("STALE"))
+		assertFile(t, partPath(dest), []byte("STALE"))
 		if got := rec.seen(); len(got) != 0 {
 			t.Errorf("requests = %d, want none", len(got))
 		}
@@ -2152,7 +2098,7 @@ func TestFetchURLStalePartial(t *testing.T) {
 		srv, rec := fetchServer(t, servePayload(payload))
 		dest := filepath.Join(t.TempDir(), "kept.bin")
 		// A non-empty directory cannot be removed, even by root.
-		keep := filepath.Join(partPath(nil, dest), "keep")
+		keep := filepath.Join(partPath(dest), "keep")
 		if err := os.MkdirAll(keep, 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
@@ -2169,7 +2115,7 @@ func TestFetchURLStalePartial(t *testing.T) {
 			for _, sub := range []string{"", "keep"} {
 				srv, rec := fetchServer(t, servePayload(payload))
 				dest := filepath.Join(t.TempDir(), "dir.bin")
-				if err := os.MkdirAll(filepath.Join(partPath(nil, dest), sub),
+				if err := os.MkdirAll(filepath.Join(partPath(dest), sub),
 					0o700); err != nil {
 					t.Fatalf("mkdir: %v", err)
 				}
@@ -2184,7 +2130,7 @@ func TestFetchURLStalePartial(t *testing.T) {
 					t.Errorf("digest %q, sub %q: requests = %d, want none", digest, sub,
 						len(got))
 				}
-				info, err := os.Stat(partPath(nil, dest))
+				info, err := os.Stat(partPath(dest))
 				if err != nil || !info.IsDir() {
 					t.Errorf("digest %q, sub %q: directory: %v, %v, want it kept", digest,
 						sub, info, err)
@@ -2206,7 +2152,7 @@ func TestFetchURLStalePartial(t *testing.T) {
 		// The kernel puts dest in root/deep; a cleaned path would name root/x.
 		sep := string(filepath.Separator)
 		dest := link + sep + ".." + sep + "x"
-		other := partPath(nil, filepath.Join(root, "x"))
+		other := partPath(filepath.Join(root, "x"))
 		if err := os.WriteFile(other, []byte("KEEP"), 0o600); err != nil {
 			t.Fatalf("write other: %v", err)
 		}
@@ -2220,7 +2166,7 @@ func TestFetchURLStalePartial(t *testing.T) {
 	t.Run("a cancellation beats a failed removal", func(t *testing.T) {
 		srv, rec := fetchServer(t, servePayload(payload))
 		dest := filepath.Join(t.TempDir(), "late.bin")
-		keep := filepath.Join(partPath(nil, dest), "keep")
+		keep := filepath.Join(partPath(dest), "keep")
 		if err := os.MkdirAll(keep, 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
@@ -2280,7 +2226,7 @@ func TestFetchURLDigest(t *testing.T) {
 		if strings.Contains(stderr.String(), "failed:") {
 			t.Errorf("retry output %q, want none", stderr.String())
 		}
-		assertAbsent(t, partPath(nil, dest))
+		assertAbsent(t, partPath(dest))
 		assertAbsent(t, dest)
 	})
 	t.Run("a resumed download starts over", func(t *testing.T) {
@@ -2357,7 +2303,7 @@ func TestFetchURLInvalidInput(t *testing.T) {
 	if got := rec.seen(); len(got) != 0 {
 		t.Errorf("requests = %d, want none", len(got))
 	}
-	assertFile(t, partPath(nil, dest), []byte("KEEP"))
+	assertFile(t, partPath(dest), []byte("KEEP"))
 }
 
 // TestFetchURLStalledErrorBody checks that the watchdog also covers the body of
@@ -2433,17 +2379,96 @@ func TestFetchURLWatchdogCoversOnlyBody(t *testing.T) {
 	}
 }
 
+// TestFetchURLCancelAfterResumedMismatch checks that a cancellation during the
+// attempt after a resumed digest mismatch returns the context error with the
+// mismatch attached, not the bare mismatch of a file that is gone.
+func TestFetchURLCancelAfterResumedMismatch(t *testing.T) {
+	payload := make([]byte, 1<<16)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	started := make(chan struct{})
+	var hits atomic.Int32
+	srv, rec := fetchServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 5-%d/%d",
+				len(payload)-1, len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[5:])
+			return
+		}
+		// The attempt from scratch is healthy until the call is canceled.
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload[:10])
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+	})
+	dest := filepath.Join(t.TempDir(), "resumed.bin")
+	seedPart(t, dest, []byte("WRONG"), 0o600)
+	opts := fetchOptions(srv)
+	opts.WantDigest = fetchDigest(payload)
+	opts.BackoffOptions = fetchBackoff
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+	_, err := FetchURL(ctx, srv.URL, dest, opts)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, errDigestMismatch) {
+		t.Fatalf("FetchURL error = %v, want context.Canceled with the mismatch", err)
+	}
+	if got := rec.seen(); !slices.Equal(got, []string{"bytes=5-", ""}) {
+		t.Errorf("Range headers = %q, want a resume and a fresh request", got)
+	}
+	assertAbsent(t, dest)
+}
+
+// TestFetchURLWriteFailureUnderCancellation checks that a write error that comes
+// with a cancellation stays in the error next to the context error.
+func TestFetchURLWriteFailureUnderCancellation(t *testing.T) {
+	srv, rec := fetchServer(t, servePayload([]byte("unwritten payload")))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wrapOpenPart(t, func(f *os.File) tempFile {
+		return &cancelWriteFile{File: f, cancel: cancel}
+	})
+	opts := fetchOptions(srv)
+	opts.BackoffOptions = fetchBackoff
+	_, err := FetchURL(ctx, srv.URL, filepath.Join(t.TempDir(), "full.bin"), opts)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("FetchURL error = %v, want context.Canceled with ENOSPC", err)
+	}
+	if got := rec.seen(); len(got) != 1 {
+		t.Errorf("requests = %d, want 1", len(got))
+	}
+}
+
+// cancelWriteFile cancels the call and then fails the write as a full disk does.
+type cancelWriteFile struct {
+	*os.File
+	cancel context.CancelFunc
+}
+
+func (f *cancelWriteFile) Write([]byte) (int, error) {
+	f.cancel()
+	return 0, unix.ENOSPC
+}
+
 // TestFetchURLCancelBeforeRename checks that a cancellation after the body is
-// returned instead of publishing the file, even when the digest also mismatches,
+// returned instead of publishing the file, that a digest mismatch stays the error,
 // and that only a mismatching partial file is dropped.
 func TestFetchURLCancelBeforeRename(t *testing.T) {
 	payload := []byte("canceled payload")
 	tests := []struct {
-		name, digest       string
-		keepPart, failSync bool
+		name, digest               string
+		keepPart, failSync, resume bool
 	}{
 		{name: "without digest", keepPart: true},
 		{name: "mismatching digest", digest: strings.Repeat("0", 64)},
+		{name: "mismatching digest after a resume", digest: strings.Repeat("0", 64),
+			resume: true},
 		{name: "failing Sync", keepPart: true, failSync: true},
 	}
 	for _, tt := range tests {
@@ -2454,7 +2479,7 @@ func TestFetchURLCancelBeforeRename(t *testing.T) {
 			opts := fetchOptions(srv)
 			opts.WantDigest = tt.digest
 			if tt.failSync {
-				// The single attempt leaves Retry the failure, not the context.
+				// With retries off, Retry still wraps the context around the failure.
 				wrapOpenPart(t, func(f *os.File) tempFile {
 					return &failSyncFile{File: f}
 				})
@@ -2463,8 +2488,18 @@ func TestFetchURLCancelBeforeRename(t *testing.T) {
 			}
 			opts.HTTPClient = eofHookClient(srv, cancel)
 			dest := filepath.Join(t.TempDir(), "cancel.bin")
+			if tt.resume {
+				// A digest lets the call resume the partial file of an earlier one.
+				seedPart(t, dest, payload[:4], 0o600)
+			}
 			_, err := FetchURL(ctx, srv.URL, dest, opts)
-			if !errors.Is(err, context.Canceled) {
+			// A digest mismatch is a permanent failure, which beats the cancellation.
+			if tt.digest != "" {
+				if err == nil || errors.Is(err, context.Canceled) ||
+					!strings.Contains(err.Error(), "digest mismatch") {
+					t.Fatalf("FetchURL error = %v, want the digest mismatch", err)
+				}
+			} else if !errors.Is(err, context.Canceled) {
 				t.Fatalf("FetchURL error = %v, want context.Canceled", err)
 			}
 			if got := rec.seen(); len(got) != 1 {
@@ -2472,11 +2507,11 @@ func TestFetchURLCancelBeforeRename(t *testing.T) {
 			}
 			assertAbsent(t, dest)
 			if !tt.keepPart {
-				assertAbsent(t, partPath(nil, dest))
+				assertAbsent(t, partPath(dest))
 				return
 			}
-			assertFile(t, partPath(nil, dest), payload)
-			info, err := os.Stat(partPath(nil, dest))
+			assertFile(t, partPath(dest), payload)
+			info, err := os.Stat(partPath(dest))
 			if err != nil || info.Mode().Perm() != 0o600 {
 				t.Errorf("partial file: %v, %v, want mode 0600", info, err)
 			}
@@ -2602,7 +2637,7 @@ func TestFetchURLPartialLinks(t *testing.T) {
 		if err := os.WriteFile(victim, []byte("victim data"), 0o600); err != nil {
 			t.Fatalf("write victim: %v", err)
 		}
-		if err := os.Symlink(victim, partPath(nil, dest)); err != nil {
+		if err := os.Symlink(victim, partPath(dest)); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
 		opts := fetchOptions(srv)
@@ -2623,7 +2658,7 @@ func TestFetchURLPartialLinks(t *testing.T) {
 		}
 		opts := fetchOptions(srv)
 		opts.HTTPClient = eofHookClient(srv, func() {
-			part := partPath(nil, dest)
+			part := partPath(dest)
 			if err := os.Rename(part, part+".moved"); err != nil {
 				t.Errorf("move partial: %v", err)
 			}
@@ -2647,7 +2682,7 @@ func TestFetchURLPartialLinks(t *testing.T) {
 		if err := os.WriteFile(other, payload[:5], 0o600); err != nil {
 			t.Fatalf("write other: %v", err)
 		}
-		if err := os.Link(other, partPath(nil, dest)); err != nil {
+		if err := os.Link(other, partPath(dest)); err != nil {
 			t.Fatalf("link: %v", err)
 		}
 		opts := fetchOptions(srv)
@@ -2732,7 +2767,7 @@ func Test_downloadOncePartialCannotBeDropped(t *testing.T) {
 			srv, _ := fetchServer(t, tt.handler)
 			dest := filepath.Join(t.TempDir(), "drop.bin")
 			// A non-empty directory cannot be removed, even by root.
-			keep := filepath.Join(partPath(nil, dest), "keep")
+			keep := filepath.Join(partPath(dest), "keep")
 			if err := os.MkdirAll(keep, 0o700); err != nil {
 				t.Fatalf("mkdir: %v", err)
 			}
@@ -2757,9 +2792,10 @@ func Test_downloadOncePartialCannotBeDropped(t *testing.T) {
 		opts.HTTPClient = eofHookClient(srv, func() { _ = os.Chmod(dir, 0o500) })
 		err := callDownloadOnce(context.Background(), &opts, srv.URL, dest)
 		var stop *stopRetry
+		var keep *retryUnlessCanceled
 		if err == nil || !strings.Contains(err.Error(), "digest mismatch") ||
 			!strings.Contains(err.Error(), "remove partial file") ||
-			errors.As(err, &stop) {
+			errors.As(err, &stop) || !errors.As(err, &keep) {
 			t.Fatalf("downloadOnce() error = %v, want a retryable mismatch", err)
 		}
 	})

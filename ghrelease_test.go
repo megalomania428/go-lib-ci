@@ -118,7 +118,8 @@ func TestNewGitHubClient(t *testing.T) {
 			"https://[", "https://:443", "https://host:65536", "https://[not-ip]",
 			"https://user@host", "https://user:private@host", "https://@host",
 			"https://h?", "https://h#", "https://h/p?q=1", "https://h/p#part",
-			"https://\t/api", "https://h/\nx", "https://h/\rx"} {
+			"https://\t/api", "https://h/\nx", "https://h/\rx", "https://h/a b",
+			`https://h/a\b`, "https://h/\u00a0x"} {
 			for _, opt := range []GitHubOption{WithGitHubAPIBaseURL(raw),
 				WithGitHubUploadBaseURL(raw)} {
 				_, err := NewGitHubClient(WithGitHubRepo("o/r"), WithGitHubToken("t"), opt)

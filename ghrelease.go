@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -106,9 +105,9 @@ func WithGitHubToken(token string) GitHubOption {
 	return func(c *GitHubClient) { c.token = token }
 }
 
-// WithGitHubAnonymous allows an empty token; requests then carry no Authorization
-// header, so only public repositories are readable. Changing releases and assets
-// still needs a token and fails before any request without one.
+// WithGitHubAnonymous allows an empty token, which sends no Authorization header
+// and reads only public repositories; a set token is still sent. Changing releases
+// and assets fails before any request without a token.
 func WithGitHubAnonymous(on bool) GitHubOption {
 	return func(c *GitHubClient) { c.anonymous = on }
 }
@@ -157,32 +156,16 @@ func validReleaseTag(tag string) bool {
 	return true
 }
 
-// net/url accepts empty hosts and ports that the transport cannot dial.
+// validGitHubURL checks a URL from a reply before the token can go there.
 func validGitHubURL(u *url.URL) bool {
-	host := u.Hostname()
-	if (u.Scheme != "http" && u.Scheme != "https") || host == "" || u.User != nil {
-		return false
-	}
-	if strings.HasPrefix(u.Host, "[") || strings.Contains(host, ":") {
-		if _, err := netip.ParseAddr(host); err != nil {
-			return false
-		}
-	}
-	if port := u.Port(); port != "" {
-		_, err := strconv.ParseUint(port, 10, 16)
-		return err == nil
-	}
-	return true
-}
-
-func validGitHubBase(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && validGitHubURL(u) && !strings.ContainsAny(raw, "?#")
+	return (u.Scheme == "http" || u.Scheme == "https") && u.User == nil && dialableHost(u)
 }
 
 // NewGitHubClient validates options without making any requests. The REST and upload
-// bases must be HTTP(S) URLs with a host and no credentials, query or fragment.
-// A path prefix is allowed.
+// bases may have a path prefix.
+//
+// Both bases must be HTTP(S) URLs with a host and a valid port, without user info,
+// query or fragment, and without white space, control characters or backslashes.
 func NewGitHubClient(opts ...GitHubOption) (*GitHubClient, error) {
 	c := &GitHubClient{api: defaultAPIBaseURL, upload: "https://uploads.github.com",
 		http: newAPIHTTPClient(), stderr: os.Stderr}
@@ -196,20 +179,18 @@ func NewGitHubClient(opts ...GitHubOption) (*GitHubClient, error) {
 	if !validRepoPart(owner) || !validRepoPart(name) {
 		return nil, fmt.Errorf("GitHub repository must be owner/name: %q", c.repo)
 	}
-	if !validGitHubBase(c.api) {
+	if !validBaseURL(c.api) {
 		return nil, errors.New("NewGitHubClient: invalid API base URL")
 	}
-	if !validGitHubBase(c.upload) {
+	if !validBaseURL(c.upload) {
 		return nil, errors.New("NewGitHubClient: invalid upload base URL")
 	}
 	c.token = strings.TrimSpace(c.token)
 	if !c.anonymous && c.token == "" {
 		return nil, fmt.Errorf("NewGitHubClient: token: %w", ErrMissingOption)
 	}
-	for i := 0; i < len(c.token); i++ {
-		if b := c.token[i]; b == 0x7f || (b < ' ' && b != '\t') {
-			return nil, errors.New("NewGitHubClient: invalid token header value")
-		}
+	if !validHeaderValue(c.token) {
+		return nil, errors.New("NewGitHubClient: invalid token header value")
 	}
 	if c.http == nil {
 		c.http = newAPIHTTPClient()

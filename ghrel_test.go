@@ -1423,6 +1423,32 @@ func TestFetchGitHubReleaseCancellation(t *testing.T) {
 		check(t, path, err)
 		assertUnchanged(t, old, []byte("old"))
 	})
+	t.Run("digest mismatch at the end of the body", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, _ := lookupServer(t, payload, func(w http.ResponseWriter,
+			r *http.Request) {
+			writeRelease(w, r, "asset.bin", "sha256:"+strings.Repeat("0", 64))
+		})
+		opts := lookupOptions(t, srv)
+		opts.FallbackToExisting = true
+		// Only the asset body cancels, after its last byte.
+		hook := eofHookClient(srv, cancel).Transport
+		opts.HTTPClient = &http.Client{Transport: testRoundTrip(
+			func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/asset" {
+					return hook.RoundTrip(r)
+				}
+				return srv.Client().Transport.RoundTrip(r)
+			})}
+		old := seedAsset(t, opts.DestDir, []byte("old"))
+		path, err := FetchGitHubRelease(ctx, opts)
+		if path != "" || errors.Is(err, context.Canceled) ||
+			!strings.Contains(fmt.Sprint(err), "digest mismatch") {
+			t.Errorf("path %q, err %v, want the digest mismatch as is", path, err)
+		}
+		assertUnchanged(t, old, []byte("old"))
+	})
 	t.Run("after selection", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1514,25 +1540,6 @@ func TestFetchGitHubReleaseStalePartial(t *testing.T) {
 		}
 		assertUnchanged(t, path, payload)
 	}
-	t.Run("missing partial is not removed", func(t *testing.T) {
-		// A read-only directory refuses even the removal of a missing file.
-		removals := 0
-		orig := fetchRemove
-		fetchRemove = func(string) error {
-			removals++
-			return errors.New("read-only file system")
-		}
-		t.Cleanup(func() { fetchRemove = orig })
-		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
-			writeRelease(w, r, "asset.bin", "")
-		})
-		path, err := FetchGitHubRelease(context.Background(), lookupOptions(t, srv))
-		if err != nil || removals != 0 || hits.Load() != 1 {
-			t.Fatalf("path %q, err %v, removals %d, asset requests %d", path, err,
-				removals, hits.Load())
-		}
-		assertUnchanged(t, path, payload)
-	})
 	t.Run("digest keeps partial", func(t *testing.T) {
 		var ranges atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,
@@ -1565,71 +1572,59 @@ func TestFetchGitHubReleaseStalePartial(t *testing.T) {
 		}
 		assertUnchanged(t, path, payload)
 	})
-	t.Run("partial lookup fails", func(t *testing.T) {
-		orig := fetchLstat
-		fetchLstat = func(name string) (os.FileInfo, error) {
-			if strings.HasSuffix(name, ".part") {
-				return nil, errors.New("input/output error")
-			}
-			return orig(name)
-		}
-		t.Cleanup(func() { fetchLstat = orig })
-		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
-			writeRelease(w, r, "asset.bin", "")
-		})
-		path, err := FetchGitHubRelease(context.Background(), lookupOptions(t, srv))
-		if err == nil || !strings.Contains(err.Error(), "stale partial") || path != "" ||
-			hits.Load() != 0 {
-			t.Errorf("path %q, err %v, asset requests %d", path, err, hits.Load())
-		}
-	})
-	t.Run("cancel during partial lookup", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		origStat, origRemove := fetchLstat, fetchRemove
-		fetchLstat = func(name string) (os.FileInfo, error) {
-			if strings.HasSuffix(name, ".part") {
-				cancel()
-			}
-			return origStat(name)
-		}
-		removals := 0
-		fetchRemove = func(name string) error {
-			removals++
-			return origRemove(name)
-		}
-		t.Cleanup(func() { fetchLstat, fetchRemove = origStat, origRemove })
-		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
-			writeRelease(w, r, "asset.bin", "")
-		})
-		opts := lookupOptions(t, srv)
-		part := filepath.Join(opts.DestDir, ".asset.bin.part")
-		if err := os.WriteFile(part, []byte("STALE"), 0o644); err != nil {
-			t.Fatalf("seed part: %v", err)
-		}
-		path, err := FetchGitHubRelease(ctx, opts)
-		if !errors.Is(err, context.Canceled) || path != "" || removals != 0 ||
-			hits.Load() != 0 {
-			t.Errorf("path %q, err %v, removals %d, asset requests %d", path, err,
-				removals, hits.Load())
-		}
-		assertUnchanged(t, part, []byte("STALE"))
-	})
 	t.Run("removal fails", func(t *testing.T) {
-		srv, hits := assetServer(t, payload, func(w http.ResponseWriter, r *http.Request) {
-			writeRelease(w, r, "asset.bin", "")
-		})
-		opts := lookupOptions(t, srv)
-		part := filepath.Join(opts.DestDir, ".asset.bin.part")
-		if err := os.MkdirAll(filepath.Join(part, "keep"), 0o755); err != nil {
-			t.Fatalf("seed part dir: %v", err)
-		}
-		path, err := FetchGitHubRelease(context.Background(), opts)
-		if err == nil || !strings.Contains(err.Error(), "stale partial") || path != "" ||
-			hits.Load() != 0 {
-			t.Errorf("path %q, err %v, asset requests %d", path, err, hits.Load())
+		for _, fallback := range []bool{false, true} {
+			srv, hits := assetServer(t, payload, func(w http.ResponseWriter,
+				r *http.Request) {
+				writeRelease(w, r, "asset.bin", "")
+			})
+			opts := lookupOptions(t, srv)
+			opts.FallbackToExisting = fallback
+			var log bytes.Buffer
+			opts.Stderr = &log
+			want := ""
+			if fallback {
+				want = seedAsset(t, opts.DestDir, []byte("old"))
+			}
+			part := filepath.Join(opts.DestDir, ".asset.bin.part")
+			if err := os.MkdirAll(filepath.Join(part, "keep"), 0o755); err != nil {
+				t.Fatalf("seed part dir: %v", err)
+			}
+			// The removal fails every attempt within the budget, before any request.
+			path, err := FetchGitHubRelease(context.Background(), opts)
+			failed := err != nil && strings.Contains(err.Error(), "remove partial file")
+			if failed == fallback || path != want || hits.Load() != 0 ||
+				strings.Count(log.String(), "failed: remove partial file") < 2 {
+				t.Errorf("fallback %v: path %q, err %v, asset requests %d, log %q",
+					fallback, path, err, hits.Load(), log.String())
+			}
+			if fallback {
+				assertUnchanged(t, want, []byte("old"))
+			}
 		}
 	})
+}
+
+// TestFetchGitHubReleaseWriteFailureUnderCancellation checks that FetchRelease keeps
+// a write error that comes with a cancellation and does not fall back.
+func TestFetchGitHubReleaseWriteFailureUnderCancellation(t *testing.T) {
+	srv, hits := assetServer(t, []byte("unwritten"), func(w http.ResponseWriter,
+		r *http.Request) {
+		writeRelease(w, r, "asset.bin", "")
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wrapOpenPart(t, func(f *os.File) tempFile {
+		return &cancelWriteFile{File: f, cancel: cancel}
+	})
+	opts := lookupOptions(t, srv)
+	opts.FallbackToExisting = true
+	seedAsset(t, opts.DestDir, []byte("old"))
+	path, err := FetchGitHubRelease(ctx, opts)
+	if path != "" || !errors.Is(err, context.Canceled) || !errors.Is(err, unix.ENOSPC) ||
+		hits.Load() != 1 {
+		t.Errorf("path %q, err %v, asset requests %d", path, err, hits.Load())
+	}
 }
 
 // TestFetchGitHubReleaseNoticeWriteErrors checks that failing notice writers change

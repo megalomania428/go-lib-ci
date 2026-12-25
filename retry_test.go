@@ -175,14 +175,14 @@ func TestRetryStopAndPause(t *testing.T) {
 		{name: "stop", results: []error{&stopRetry{failure}}, calls: 1, wantErr: failure},
 		{name: "stop wins over cancellation", cancel: true,
 			results: []error{&stopRetry{failure}}, calls: 1, wantErr: failure},
-		{name: "backoff exceeds budget despite cancellation", cancel: true,
+		{name: "cancellation beats a backoff beyond the budget", cancel: true,
 			opts:    RetryOptions{BackoffOptions: BackoffOptions{MaxRetriesTime: 1}},
-			results: []error{failure}, calls: 1, wantErr: failure},
-		{name: "server pause exceeds budget despite cancellation", cancel: true,
+			results: []error{failure}, calls: 1, wantErr: context.Canceled},
+		{name: "cancellation beats a server pause beyond the budget", cancel: true,
 			opts:    RetryOptions{BackoffOptions: fast},
 			results: []error{&retryPause{failure, fast.MaxRetriesTime}},
 			calls:   1,
-			wantErr: failure},
+			wantErr: context.Canceled},
 		{name: "pause and backoff exceed budget", opts: RetryOptions{
 			BackoffOptions: BackoffOptions{MaxRetriesTime: 111 * time.Second,
 				BackoffInitial: time.Minute, BackoffCap: time.Minute}},
@@ -228,8 +228,10 @@ func TestRetryStopAndPause(t *testing.T) {
 				}
 				return tt.results[calls-1]
 			})
-			if tt.cancel && (err != failure || log.Len() != 0) {
-				t.Errorf("Retry() = %v, log %q, want original error and no log", err, log)
+			// A stop stays the bare failure; otherwise the cancellation wraps it.
+			if tt.cancel && (!errors.Is(err, failure) || log.Len() != 0 ||
+				(err == failure) != (tt.wantErr == failure)) {
+				t.Errorf("Retry() = %v, log %q, want the failure and no log", err, log)
 			}
 			if !errors.Is(err, tt.wantErr) || (err == nil) != (tt.wantErr == nil) ||
 				calls != tt.calls || fmt.Sprint(waits) != fmt.Sprint(tt.waits) {
@@ -328,6 +330,7 @@ func TestRetryCancel(t *testing.T) {
 		// cancel as it ends without an error.
 		wait                 string
 		cancelInClose        bool
+		budget               time.Duration
 		want                 string
 		wantAPI              bool
 		closes, lines, waits int
@@ -338,6 +341,9 @@ func TestRetryCancel(t *testing.T) {
 		{name: "cancel in the second attempt keeps the first failure",
 			attempts: []attempt{fail(first), abort},
 			want:     "context canceled (last error: first)", closes: 1, lines: 1, waits: 1},
+		{name: "cancel in the second attempt keeps the first failure without budget",
+			attempts: []attempt{fail(first), abort}, budget: time.Millisecond,
+			want: "context canceled (last error: first)", closes: 1, lines: 1, waits: 1},
 		{name: "cancel in the first attempt gives the cause alone",
 			attempts: []attempt{abort}, want: "context canceled"},
 		{name: "a failure that comes with the cancellation is the last error",
@@ -376,7 +382,12 @@ func TestRetryCancel(t *testing.T) {
 			}
 			log := &bytes.Buffer{}
 			calls := 0
-			err := Retry(ctx, RetryOptions{BackoffOptions: fast, Stderr: log,
+			opts := fast
+			if tt.budget != 0 {
+				// One backoff of fast spends it, so the second attempt has none left.
+				opts.MaxRetriesTime = tt.budget
+			}
+			err := Retry(ctx, RetryOptions{BackoffOptions: opts, Stderr: log,
 				IdleCloser: closer}, func(ctx context.Context) error {
 				calls++
 				return tt.attempts[calls-1](ctx, cancel)
@@ -404,6 +415,62 @@ func TestRetryCancel(t *testing.T) {
 				t.Errorf("Retry() calls %d, closes %d, lines %d, waits %d, want %d, %d, %d, %d",
 					calls, closer.calls, lines, waits, len(tt.attempts), tt.closes, tt.lines,
 					tt.waits)
+			}
+		})
+	}
+}
+
+// TestRetryKeepsMarkedFailure checks that a failure marked to be kept on
+// cancellation is the result of a cancellation at any point before the next attempt.
+func TestRetryKeepsMarkedFailure(t *testing.T) {
+	kept := errors.New("kept")
+	fast := BackoffOptions{MaxRetriesTime: time.Second, BackoffInitial: time.Millisecond,
+		BackoffStep: time.Millisecond, BackoffCap: time.Millisecond}
+	original := retryWait
+	t.Cleanup(func() { retryWait = original })
+	stages := []string{"attempt", "close", "wait", "after wait", "next attempt"}
+	for _, stage := range stages {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			retryWait = func(ctx context.Context, _ time.Duration) error {
+				switch stage {
+				case "wait":
+					cancel()
+					return ctx.Err()
+				case "after wait":
+					cancel()
+				}
+				return nil
+			}
+			closer := &cancelCloser{}
+			if stage == "close" {
+				closer.cancel = cancel
+			}
+			calls := 0
+			err := Retry(ctx, RetryOptions{BackoffOptions: fast, Stderr: &bytes.Buffer{},
+				IdleCloser: closer}, func(ctx context.Context) error {
+				calls++
+				if calls == 2 {
+					cancel()
+					return fmt.Errorf("aborted: %w", ctx.Err())
+				}
+				if stage == "attempt" {
+					cancel()
+				}
+				return &retryUnlessCanceled{kept}
+			})
+			if stage == "next attempt" {
+				// The mark ended when the next attempt started.
+				if !errors.Is(err, context.Canceled) || !errors.Is(err, kept) ||
+					calls != 2 {
+					t.Errorf("Retry() = %v after %d calls, want cancellation with %v",
+						err, calls, kept)
+				}
+				return
+			}
+			if err != kept || calls != 1 {
+				t.Errorf("Retry() = %v after %d calls, want %v after 1", err, calls, kept)
 			}
 		})
 	}

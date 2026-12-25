@@ -154,6 +154,20 @@ type tempFile interface {
 	Close() error
 }
 
+// failedWrite records a write error, which a cancellation cannot have caused.
+type failedWrite struct {
+	io.Writer
+	err error
+}
+
+func (w *failedWrite) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err != nil {
+		w.err = err
+	}
+	return n, err
+}
+
 // osOpenPart opens the private partial-download file: with truncate a new file
 // replaces whatever name holds, a link included; otherwise the checked file is
 // opened for append. Tests override it to inject Sync or Close errors.
@@ -227,18 +241,24 @@ func applyDownloadDefaults(opts *DownloadOptions) {
 // an earlier call is discarded: nothing proves it matches the server file.
 //
 // A 206 reply must start at the partial file size and run to the end of the file.
-// A 416 reply naming the partial file size publishes that file; any other 416
-// discards it.
+// A 416 reply naming that size completes the download with the partial file,
+// digest check included; any other 416 discards it.
 //
-// An invalid URL, digest or option fails before any request. A digest mismatch of
-// a file downloaded from the first byte is not retried; after a resume or a 416
-// reply the download starts over.
+// An invalid URL, digest or option fails before any request.
+//
+// A digest mismatch of a file downloaded from the first byte is not retried unless
+// its partial file cannot be removed. After a resume or a 416 reply the download
+// starts over while ctx and MaxRetriesTime allow.
 //
 // Error texts omit the user info, query and fragment of the URL, which may carry
-// credentials; the quoted body is the server's own. A cancellation seen before
-// the rename returns the context error and keeps the partial file unless the
-// attempt already found it unusable: a digest mismatch, or a 206 or 416 reply
-// that does not fit it.
+// credentials; the quoted body is the server's own.
+//
+// A cancellation before the rename returns the context error, wrapped with the
+// last failure it did not cause, and keeps the partial file unless a 206 or 416
+// reply did not fit.
+//
+// Under cancellation too, a digest mismatch is the error and removes the partial
+// file when it can.
 func FetchURL(ctx context.Context, url, dest string, opts DownloadOptions) (string,
 	error) {
 	if url == "" {
@@ -267,7 +287,7 @@ func downloadWithRetry(
 	// loop, so every attempt works on the same file and a retry can resume
 	// from the bytes an earlier attempt already downloaded. Retry only sees
 	// the closure, so the path must be fixed here rather than in downloadOnce.
-	part := partPath(opts, dest)
+	part := partPath(dest)
 	// Without a digest nothing proves that a partial file of an earlier call
 	// matches the server file. Retry checks ctx before the first attempt, so a
 	// canceled call leaves that file alone.
@@ -286,12 +306,6 @@ func downloadWithRetry(
 		if err == nil {
 			err = downloadOnce(ctx, opts, url, dest, part)
 		}
-		// Retry returns a stop or the failure of the last attempt before it
-		// looks at ctx, so a cancellation seen by the end of the attempt must
-		// reach the caller in place of whatever failed.
-		if err != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
 		return err
 	})
 }
@@ -304,7 +318,7 @@ func checkDownload(opts *DownloadOptions, rawURL, dest string) error {
 	}
 	// The parse error quotes the URL, which may carry credentials.
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Hostname() == "" || !validPort(u.Port()) {
+	if err != nil || !dialableHost(u) {
 		return errors.New("invalid download URL")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
@@ -317,11 +331,11 @@ func checkDownload(opts *DownloadOptions, rawURL, dest string) error {
 		return fmt.Errorf("download destination %q names no file", dest)
 	}
 	if opts.WantDigest != "" {
-		digest, err := hex.DecodeString(opts.WantDigest)
-		if err != nil || len(digest) != sha256.Size {
+		digest, ok := sha256Hex(opts.WantDigest)
+		if !ok {
 			return errors.New("invalid sha256 digest: want 64 hex digits")
 		}
-		opts.WantDigest = hex.EncodeToString(digest)
+		opts.WantDigest = digest
 	}
 	if opts.ConnectTimeout < 0 {
 		return fmt.Errorf("negative ConnectTimeout %s", opts.ConnectTimeout)
@@ -332,19 +346,13 @@ func checkDownload(opts *DownloadOptions, rawURL, dest string) error {
 	return nil
 }
 
-// validPort accepts no port or one of 0-65535; url.Parse takes any digits.
-func validPort(port string) bool {
-	_, err := strconv.ParseUint(port, 10, 16)
-	return port == "" || err == nil
-}
-
 // partPath returns the deterministic partial-download file path next to dest.
 // It derives from dest alone: two destinations never share it, and Name, a mere
-// label, cannot move it to another directory. The directory part of dest stays
-// as written: after a symlink ".." leads where the kernel puts dest, not where a
-// cleaned path points. The options are ignored; the parameter stays for the
-// callers that pass them.
-func partPath(_ *DownloadOptions, dest string) string {
+// label, cannot move it to another directory.
+//
+// The directory part of dest stays as written: after a symlink ".." leads where
+// the kernel puts dest, not where a cleaned path points.
+func partPath(dest string) string {
 	base := filepath.Base(dest)
 	return dest[:len(dest)-len(base)] + "." + base + ".part"
 }
@@ -469,12 +477,17 @@ func downloadOnce(
 	wrapped := bar.WrapReader(src)
 	stopWatch := startWatchdog(dlCtx, cancel, stalled, &counter, opts)
 	defer stopWatch()
-	written, copyErr := io.Copy(tmp, wrapped)
+	dst := &failedWrite{Writer: tmp}
+	written, copyErr := io.Copy(dst, wrapped)
 	_ = wrapped.Close()
 	stopWatch()
 	if copyErr != nil {
 		// Keep the partial file on transfer errors and stalls: preserving it
 		// is exactly what lets the next attempt resume from where this left.
+		// A failed write stays this attempt's own failure under cancellation.
+		if dst.err != nil {
+			return dst.err
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -537,6 +550,10 @@ func syncPart(part string) error {
 	return tmp.Close()
 }
 
+// errDigestMismatch marks a file that fails the expected digest, so that a caller
+// adding the cancellation to an error leaves this one as is.
+var errDigestMismatch = errors.New("digest mismatch")
+
 // publish verifies the synced partial file and renames it to dest. A mismatch
 // after a download from the first byte stops the retries: the expected digest
 // itself is wrong.
@@ -553,14 +570,16 @@ func publish(
 		}
 		if got != opts.WantDigest {
 			mismatch := fmt.Errorf(
-				"digest mismatch: expected %s, received %s", opts.WantDigest, got,
+				"%w: expected %s, received %s", errDigestMismatch, opts.WantDigest, got,
 			)
-			// A partial file that is still there would be resumed, so retry.
+			// A partial file that is still there would be resumed, so retry unless
+			// the call is canceled.
 			if err := dropPart(part); err != nil {
-				return fmt.Errorf("%w; %w", mismatch, err)
+				return &retryUnlessCanceled{fmt.Errorf("%w; %w", mismatch, err)}
 			}
+			// Another attempt starts over, but a canceled call ends with the mismatch.
 			if resumed {
-				return mismatch
+				return &retryUnlessCanceled{mismatch}
 			}
 			return &stopRetry{mismatch}
 		}
@@ -733,10 +752,9 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return !info.IsDir()
+// sha256Hex returns sum in lowercase, the form of sha256File, if it is 64 hex
+// digits in any case.
+func sha256Hex(sum string) (string, bool) {
+	digest, err := hex.DecodeString(sum)
+	return hex.EncodeToString(digest), err == nil && len(digest) == sha256.Size
 }

@@ -43,8 +43,8 @@ var telegramQuotes = strings.NewReplacer(
 	`\u0027`, `"`, `\x22`, `"`, `\x27`, `"`,
 )
 
-// TelegramAPIError represents an unsuccessful Telegram API response or a redirect,
-// which is never followed.
+// TelegramAPIError represents an unsuccessful Telegram API response or a redirect
+// returned as is.
 type TelegramAPIError struct {
 	// Code is the 3xx status of a redirect, or Telegram's error_code or the unsuccessful
 	// HTTP status. Other codes below 400 become 500, and codes beyond int saturate.
@@ -104,8 +104,10 @@ func WithTelegramStderr(w io.Writer) TelegramOption {
 }
 
 // NewTelegramClient validates configuration and skips getMe. The token may hold only
-// ASCII letters, digits, ':', '_' and '-'. The server URL needs http or https and a
-// host, and no userinfo, query or fragment.
+// ASCII letters, digits, ':', '_' and '-'.
+//
+// The server URL must be HTTP(S) with a host and a valid port, without user info,
+// query or fragment, and without white space, control characters or backslashes.
 func NewTelegramClient(opts ...TelegramOption) (*TelegramClient, error) {
 	c := &TelegramClient{server: "https://api.telegram.org",
 		http: newAPIHTTPClient(), stderr: os.Stderr}
@@ -120,7 +122,7 @@ func NewTelegramClient(opts ...TelegramOption) (*TelegramClient, error) {
 	if strings.Trim(c.token, telegramTokenChars) != "" {
 		return nil, errors.New("NewTelegramClient: invalid bot token")
 	}
-	if !validTelegramServer(c.server) {
+	if !validBaseURL(c.server) {
 		return nil, errors.New("NewTelegramClient: invalid server URL")
 	}
 	if c.http == nil {
@@ -131,12 +133,11 @@ func NewTelegramClient(opts ...TelegramOption) (*TelegramClient, error) {
 	}
 	// A followed redirect could resend the POST elsewhere or let a GET reply stand in
 	// for the post. The copy leaves the caller's client as it is.
+	//
+	// http.Client parses Location before CheckRedirect and fails on a malformed one.
+	// The transport below drops Location, so the client returns every redirect as is
+	// and never calls CheckRedirect.
 	h := *c.http
-	h.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	// http.Client parses Location before CheckRedirect, so a malformed one would fail
-	// the request instead of returning the redirect.
 	base := h.Transport
 	if base == nil {
 		base = http.DefaultTransport
@@ -146,20 +147,6 @@ func NewTelegramClient(opts ...TelegramOption) (*TelegramClient, error) {
 	c.bot, _ = bot.New(c.token, bot.WithSkipGetMe(), bot.WithServerURL(c.server),
 		bot.WithHTTPClient(0, &telegramHTTP{client: &h, token: c.token}))
 	return c, nil
-}
-
-// validTelegramServer takes the authority after the first scheme separator, so a URL
-// nested in the path of a proxy base cannot hide userinfo.
-func validTelegramServer(base string) bool {
-	_, rest, _ := strings.Cut(base, ":")
-	rest, nested := strings.CutPrefix(rest, "//")
-	authority, _, _ := strings.Cut(rest, "/")
-	unsafe := func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }
-	if !nested || authority == "" || strings.Contains(authority, "@") ||
-		strings.Contains(base, `\`) || strings.IndexFunc(base, unsafe) >= 0 {
-		return false
-	}
-	return validGitHubBase(base)
 }
 
 type postConfig struct {

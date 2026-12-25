@@ -116,6 +116,11 @@ func TestNewVaultClient(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "space and backslash in the path",
+			args:    args{opts: VaultOptions{Address: `https://v/a b\c`, Token: "tok"}},
+			wantErr: true,
+		},
+		{
 			name: "path prefix, capital scheme, trimmed token and retry settings",
 			args: args{opts: VaultOptions{
 				Address:        "HTTPS://vault:8200/base/",

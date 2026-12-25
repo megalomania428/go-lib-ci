@@ -31,9 +31,11 @@ type VaultClient struct {
 
 // VaultOptions configures a VaultClient.
 type VaultOptions struct {
-	// Address is the Vault base URL, e.g. http://vault.example.com:8200. It must be
-	// an HTTP(S) URL with a host and no credentials, query or fragment. A path prefix,
-	// such as that of a reverse proxy, stays in front of /v1.
+	// Address is the Vault base URL, e.g. http://vault.example.com:8200. A path
+	// prefix, such as that of a reverse proxy, stays in front of /v1.
+	//
+	// The URL must be HTTP(S) with a host and a valid port, without user info, query
+	// or fragment, and without white space, control characters or backslashes.
 	Address string
 	// Token is the Vault token sent as "Authorization: Bearer <token>". The default
 	// client drops it on a redirect to another origin, while a custom HTTPClient
@@ -64,14 +66,12 @@ func NewVaultClient(opts VaultOptions) (*VaultClient, error) {
 	if token == "" {
 		return nil, errors.New("vault token is required")
 	}
-	for i := 0; i < len(token); i++ {
-		if b := token[i]; b == 0x7f || (b < ' ' && b != '\t') {
-			return nil, errors.New("vault token is not a valid header value")
-		}
+	if !validHeaderValue(token) {
+		return nil, errors.New("vault token is not a valid header value")
 	}
-	// The GitHub base check is the same rule: HTTP(S), an explicit host and no
-	// credentials, query or fragment.
-	if !validGitHubBase(opts.Address) {
+	// Every API base follows one rule: HTTP(S), an explicit host and no credentials,
+	// query or fragment.
+	if !validBaseURL(opts.Address) {
 		return nil, errors.New(
 			"vault address must be an HTTP(S) URL with a host and no credentials, " +
 				"query or fragment")

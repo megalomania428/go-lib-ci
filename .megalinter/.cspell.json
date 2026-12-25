@@ -4,10 +4,13 @@
   "words": [
     "covermode",
     "coverprofile",
+    "dialable",
     "dpkg",
     "errorf",
     "ghrel",
     "ghrelease",
+    "gofmt",
+    "httptest",
     "ints",
     "unparseable"
   ]

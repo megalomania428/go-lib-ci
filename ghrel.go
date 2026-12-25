@@ -52,8 +52,11 @@ type FetchOptions struct {
 	// when the release lookup or the download fails after all retries. Symlinks,
 	// FIFOs and other special files are never kept.
 	//
-	// Cancellation, invalid options, a directory error, an invalid digest or asset
-	// URL and a stale partial file that cannot be removed never fall back. A
+	// Cancellation, an invalid asset name or tag, a directory error and an invalid
+	// digest or asset URL never fall back.
+	//
+	// A failure of the download step falls back like a failed transfer, even an
+	// invalid download option or a stale partial file that cannot be removed. A
 	// failing notice write does not change the result.
 	FallbackToExisting bool
 	// ConnectTimeout limits the TCP connect, TLS handshake and response. Zero
@@ -249,10 +252,6 @@ func FetchGitHubRelease(ctx context.Context, opts FetchOptions) (string, error) 
 // context while the directory is being created.
 var fetchMkdirAll = os.MkdirAll
 
-// fetchRemove removes a stale partial file; tests replace it to make the removal
-// fail.
-var fetchRemove = os.Remove
-
 // fetchLstat inspects local files; tests replace it to see which local steps run.
 var fetchLstat = os.Lstat
 
@@ -356,7 +355,6 @@ func (c *GitHubClient) FetchRelease(ctx context.Context,
 		want, digestErr = parseDigest(asset.Digest)
 	}
 	reuse := false
-	var staleErr error
 	switch {
 	case ctx.Err() != nil:
 		// A context canceled with the answer starts no local step.
@@ -367,22 +365,9 @@ func (c *GitHubClient) FetchRelease(ctx context.Context,
 			local, err := sha256File(dest)
 			reuse = err == nil && local == want
 		}
-	case digestErr == nil:
-		// Only a digest shows that a partial file of an earlier run belongs to the
-		// same asset; resuming it unchecked could join two different files. A
-		// missing one is left alone: a read-only directory refuses even that removal.
-		part := partPath(&dl, dest)
-		_, err := fetchLstat(part)
-		switch {
-		case err == nil && ctx.Err() == nil:
-			staleErr = fetchRemove(part)
-		case err != nil && !errors.Is(err, os.ErrNotExist):
-			// A partial file that cannot be inspected might still be resumed.
-			staleErr = err
-		}
 	}
 	// A cancellation that arrived with the answer or during a local step beats
-	// errors in the metadata, a failed removal and the reuse of the local file.
+	// errors in the metadata and the reuse of the local file.
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -400,9 +385,7 @@ func (c *GitHubClient) FetchRelease(ctx context.Context,
 		return "", errors.New(
 			"FetchRelease: asset URL must be on the API origin without credentials")
 	}
-	if staleErr != nil && !errors.Is(staleErr, os.ErrNotExist) {
-		return "", fmt.Errorf("stale partial file: %w", staleErr)
-	}
+	// Without want, downloadWithRetry drops a partial file of an earlier run.
 	dl.WantDigest = want
 	if err := downloadWithRetry(ctx, &dl, asset.URL, dest); err != nil {
 		return f.keepExisting(ctx, dl.Stderr, dest, "download failed", err)
@@ -422,8 +405,9 @@ func (f *fetchReleaseConfig) keepExisting(ctx context.Context, w io.Writer, dest
 	}
 	if cause := ctx.Err(); cause != nil {
 		// An error that already reports the cancellation keeps its context and the
-		// last error Retry attached, if any; any other one is attached to it.
-		if !errors.Is(err, cause) {
+		// last error Retry attached, if any. A digest mismatch stays as is, as in
+		// FetchURL; any other error is attached to the cancellation.
+		if !errors.Is(err, cause) && !errors.Is(err, errDigestMismatch) {
 			err = retryCanceled(cause, err, nil)
 		}
 		return "", err
@@ -515,10 +499,13 @@ func parseDigest(raw string) (string, error) {
 		return "", nil
 	}
 	sum, ok := strings.CutPrefix(raw, "sha256:")
-	if !ok || len(sum) != 64 || strings.Trim(sum, "0123456789abcdefABCDEF") != "" {
+	if ok {
+		sum, ok = sha256Hex(sum)
+	}
+	if !ok {
 		return "", fmt.Errorf("FetchRelease: unsupported asset digest %q", raw)
 	}
-	return strings.ToLower(sum), nil
+	return sum, nil
 }
 
 func tagLabel(tag string) string {

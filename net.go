@@ -10,11 +10,13 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // responseStallTimeout allows tests to trigger a silent response body quickly.
@@ -343,4 +345,50 @@ const errorBodyLimit = 8192
 func errorBody(r io.Reader) (string, error) {
 	body, err := io.ReadAll(io.LimitReader(r, errorBodyLimit))
 	return strings.TrimSpace(string(body)), err
+}
+
+// dialableHost accepts a URL with a host and a port the transport can dial: net/url
+// takes an empty host, a malformed IP literal and any digits as a port.
+func dialableHost(u *url.URL) bool {
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	if strings.HasPrefix(u.Host, "[") || strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(u.Port(), 10, 16)
+	return u.Port() == "" || err == nil
+}
+
+// validBaseURL is the rule of every API base: HTTP(S) with a dialable host and no
+// credentials, query or fragment; a path prefix is allowed.
+//
+// The authority is taken after the first scheme separator, so a URL nested in the
+// path of a proxy base cannot hide userinfo. White space, control characters and
+// backslashes, which parsers split differently, fail anywhere.
+func validBaseURL(raw string) bool {
+	_, rest, _ := strings.Cut(raw, ":")
+	rest, nested := strings.CutPrefix(rest, "//")
+	authority, _, _ := strings.Cut(rest, "/")
+	unsafe := func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }
+	if !nested || authority == "" || strings.Contains(authority, "@") ||
+		strings.ContainsAny(raw, `\?#`) || strings.IndexFunc(raw, unsafe) >= 0 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && dialableHost(u)
+}
+
+// validHeaderValue rejects the bytes net/http refuses in a header value, so a bad
+// token fails at construction instead of on every request.
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if b := value[i]; b == 0x7f || (b < ' ' && b != '\t') {
+			return false
+		}
+	}
+	return true
 }
